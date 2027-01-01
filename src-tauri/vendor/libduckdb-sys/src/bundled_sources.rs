@@ -45,6 +45,18 @@ fn publish(staging: &Path, source_dir: &Path) -> io::Result<()> {
     match fs::rename(staging, source_dir) {
         Ok(()) => Ok(()),
         Err(_) if source_dir.join(COMPLETE).is_file() => Ok(()),
+        // CI caches (e.g. swatinem/rust-cache) can restore `source_dir` without
+        // its hidden `.complete` marker, leaving a non-empty directory that causes
+        // `rename` to fail with ENOTEMPTY/AlreadyExists. Remove the incomplete tree
+        // and publish once more.
+        Err(_) if source_dir.exists() => {
+            let _ = fs::remove_dir_all(source_dir);
+            match fs::rename(staging, source_dir) {
+                Ok(()) => Ok(()),
+                Err(_) if source_dir.join(COMPLETE).is_file() => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
         Err(err) => Err(err),
     }
 }
