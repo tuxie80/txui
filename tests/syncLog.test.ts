@@ -50,7 +50,7 @@ test('a line puts kind, target and message in fixed columns', () => {
 
 test('structured extras render into the tail, not the message', () => {
   const line = formatLine(ev({ rows: 50_000, bytes: 1024 * 1024, ms: 1204, message: 'copied' }));
-  assert.match(line, /copied \(50,000 rows, 1\.0 MB, 1 s 204 ms\)/);
+  assert.match(line, /copied \(50[,.\u00a0\u202f' ]000 rows, 1\.0 MB, 1 s 204 ms\)/);
 });
 
 test('an event with no extras has no empty parentheses', () => {
@@ -148,7 +148,7 @@ test('a table summary carries throughput, which is what runs are compared by', (
   const t = { ...emptyTally('db.orders'), chunks: 12, rows: 600_000, bytes: 1e7, ms: 2000 };
   const e = tableSummary(t, AT);
   assert.match(e.message, /12 chunks/);
-  assert.match(e.message, /300,000 rows\/s/);
+  assert.match(e.message, /300[,.\u00a0\u202f' ]000 rows\/s/);
   assert.equal(e.level, 'ok');
 });
 

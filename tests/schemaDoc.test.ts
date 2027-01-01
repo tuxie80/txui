@@ -76,8 +76,9 @@ test('row counts are opt-in', () => {
   // TABLE_ROWS is an estimate that drifts on every write, so including it by
   // default would make the document diff constantly for no schema change.
   const d = doc({ tables: [table({ rows: 1234 })] });
-  assert.ok(!toMarkdown(d).includes('1,234'));
-  assert.ok(toMarkdown(d, { includeRowCounts: true }).includes('1,234'));
+  const formatted = (1234).toLocaleString();
+  assert.ok(!toMarkdown(d).includes(formatted));
+  assert.ok(toMarkdown(d, { includeRowCounts: true }).includes(formatted));
 });
 
 // ── markdown content ────────────────────────────────────────────────────────

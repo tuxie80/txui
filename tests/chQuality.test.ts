@@ -10,7 +10,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   chStaticRules, chMetadataRules, chExplainRules, chEstimateRules,
   chQueryLogFinding, parseChEstimate, chPredicates, keyEntries,
@@ -23,7 +23,9 @@ const fx = (name: string) =>
 
 const PRUNED = fx('ch-explain-indexes.txt');
 const NOPRUNE = fx('ch-explain-indexes-noprune.txt');
-const ESTIMATE = fx('ch-explain-estimate.tsv');
+const ESTIMATE = fx(existsSync(new URL('./fixtures/ch-explain-estimate.tsv', import.meta.url))
+  ? 'ch-explain-estimate.tsv'
+  : 'ch-explain-estimate.txt');
 
 function mkMeta(over: Partial<ChTableMeta> = {}): ChTableMeta {
   return {

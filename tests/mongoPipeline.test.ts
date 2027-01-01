@@ -12,12 +12,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   WRITE_STAGES, STAGE_SNIPPETS, DEFAULT_PIPELINE,
   validatePipeline, stageName, appendSnippet,
 } from '../src/utils/mongoPipeline.ts';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 test('a valid pipeline reports its stage count', () => {
   assert.deepEqual(validatePipeline('[{"$match": {}}, {"$group": {"_id": "$g"}}]'),

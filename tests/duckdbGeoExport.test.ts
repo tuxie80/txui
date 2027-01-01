@@ -85,7 +85,7 @@ test('geoExportStatus: one line per export phase, bytes humanized', () => {
     geoExportStatus({ type: 'progress', bytes_written: 512 }), /%/);
   assert.equal(
     geoExportStatus({ type: 'done', rows_written: 2000, bytes: 512 }),
-    'done — 2,000 rows, 512 B',
+    `done — ${(2000).toLocaleString()} rows, 512 B`,
   );
   assert.equal(
     geoExportStatus({ type: 'error', message: 'boom' }),

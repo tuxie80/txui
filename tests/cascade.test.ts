@@ -129,7 +129,7 @@ test('RESTRICT and NO ACTION are blockers, and only at the first level', () => {
 test('the summary hedges the count, because it is an upper bound', () => {
   // The real number needs the join this exists to avoid running.
   const a = analyzeCascade('orders', [fk('lines', 'orders', 'CASCADE')], counts({ lines: 2060057 }), 'delete');
-  assert.match(summarize(a)!, /up to 2,060,057 rows/);
+  assert.match(summarize(a)!, /up to 2[,.\u00a0\u202f' ]060[,.\u00a0\u202f' ]057 rows/);
 });
 
 test('depth is called out, because that is the part nobody has in their head', () => {

@@ -187,7 +187,7 @@ test('the line names what is happening, not just a percentage', () => {
   const line = statusLine(tables, overallProgress(tables), { rowsPerSec: 12_345 }, 90);
   assert.match(line, /copying db\.orders/);
   assert.match(line, /2 of 2/);
-  assert.match(line, /12,345 rows\/s/);
+  assert.match(line, /12[,.\u00a0\u202f' ]345 rows\/s/);
   assert.match(line, /1 min 30 s left/);
 });
 
@@ -213,7 +213,7 @@ test('overshoot is surfaced in the line', () => {
 test('a finished run says so with its totals', () => {
   const tables = [t({ phase: 'done', rowsDone: 1000 })];
   const line = statusLine(tables, overallProgress(tables), { rowsPerSec: null }, null);
-  assert.match(line, /^Done — 1,000 rows across 1 table\./);
+  assert.match(line, /^Done — 1[,.\u00a0\u202f' ]000 rows across 1 table\./);
 });
 
 test('a cancelled or failed table contributes nothing to completion', () => {

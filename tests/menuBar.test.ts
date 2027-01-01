@@ -16,8 +16,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const rust = readFileSync(join(ROOT, 'src-tauri/src/lib.rs'), 'utf8');
 const app = readFileSync(join(ROOT, 'src/App.tsx'), 'utf8');
 const tabs = readFileSync(join(ROOT, 'src/components/QueryTabs.tsx'), 'utf8');

@@ -108,7 +108,15 @@ test('complete source and target catalogs produce a DATE-aware plan with generat
   const result = analyzeRefreshCatalog({ spec: spec(), source: [relationalSnapshot('source')], target: [target] });
   assert.deepEqual(result.blockers, []);
   assert.equal(result.complete, true);
-  assert.deepEqual(result.tables.map(item => item.action), ['time_window', 'full', 'dependency', 'full']);
+  assert.deepEqual(
+    Object.fromEntries(result.tables.map(item => [item.table, item.action])),
+    {
+      'source.children': 'time_window',
+      'source.cyc_a': 'full',
+      'source.cyc_b': 'dependency',
+      'source.parents': 'full',
+    },
+  );
   assert.ok(result.plan.tables[1].sourceSql!.includes("BETWEEN '2026-11-05' AND '2026-11-06'"));
   assert.ok(!result.plan.tables[1].sourceSql!.includes('CONVERT_TZ'));
   assert.deepEqual(result.tables.find(item => item.table === 'source.parents')!.generatedColumns, ['computed']);

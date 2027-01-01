@@ -23,7 +23,7 @@ test('strings and gone keys have no item count', () => {
 });
 
 test('a capped collection says what it is hiding', () => {
-  assert.equal(shownOfTotal(200, 41203), 'showing 200 of 41,203');
+  assert.equal(shownOfTotal(200, 41203), `showing 200 of ${(41203).toLocaleString()}`);
 });
 
 test('a fully shown or empty key earns no banner', () => {

@@ -18,6 +18,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PARAMS, generateRows, CURRENCIES, TIMEZONES,
 } from '../src/utils/datagen.ts';
@@ -155,7 +156,7 @@ test('street uses the pack street lists (aligned with the Rust arm) — pinned i
 
 // ── TS ↔ Rust corpus drift guard (the datagenParity pattern) ─────────────────
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function rustStrList(constName: string): string[] {
   const src = readFileSync(join(ROOT, 'src-tauri/src/commands/datagen.rs'), 'utf8');

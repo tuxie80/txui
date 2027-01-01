@@ -532,7 +532,7 @@ test('resumable index metadata supplies authoritative progress and zero percent'
   assert.equal(progress.phase, 'resumable index operation · paused');
   assert.equal(progress.pct, 0);
   assert.match(progress.detail, /4 min/);
-  assert.match(progress.detail, /8,192 pages/);
+  assert.match(progress.detail, /8[,.\u00a0\u202f' ]192 pages/);
   assert.match(progress.detail, /partition 2/);
 });
 
@@ -556,7 +556,7 @@ test('online index events retain only this session and this execution', () => {
   ], 41, '2026-11-02T10:00:00Z')!;
   assert.equal(progress.phase, 'stage 1 · base object build');
   assert.equal(progress.pct, null);
-  assert.match(progress.detail, /1,250 rows inserted/);
+  assert.match(progress.detail, /1[,.\u00a0\u202f' ]250 rows inserted/);
 });
 
 test('online index events without a session correlation are discarded', () => {

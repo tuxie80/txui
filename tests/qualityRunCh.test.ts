@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { runChQualityAnalysis } from '../src/utils/qualityRunCh.ts';
 import type { ChQualityChecks } from '../src/utils/qualityRunCh.ts';
 import type { QualityIo } from '../src/utils/qualityRun.ts';
@@ -15,7 +15,9 @@ const fx = (name: string) =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
 const NOPRUNE = fx('ch-explain-indexes-noprune.txt');
-const ESTIMATE = fx('ch-explain-estimate.tsv');
+const ESTIMATE = fx(existsSync(new URL('./fixtures/ch-explain-estimate.tsv', import.meta.url))
+  ? 'ch-explain-estimate.tsv'
+  : 'ch-explain-estimate.txt');
 const PIPELINE = fx('ch-explain-pipeline.txt');
 
 const CHECKS_ON: ChQualityChecks = {

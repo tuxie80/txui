@@ -108,9 +108,12 @@ test('summarizeFindings counts per kind', () => {
 
 test('the audit button label is honest about the backend cap', () => {
   assert.equal(auditButtonLabel(37), 'Audit 37 scanned keys');
-  assert.equal(auditButtonLabel(AUDIT_MAX_KEYS), 'Audit 2,000 scanned keys');
+  assert.equal(auditButtonLabel(AUDIT_MAX_KEYS), `Audit ${AUDIT_MAX_KEYS.toLocaleString()} scanned keys`);
   // Past the cap the backend silently truncates — the label must say so.
-  assert.equal(auditButtonLabel(AUDIT_MAX_KEYS + 1), 'Audit first 2,000 of 2,001 scanned keys');
+  assert.equal(
+    auditButtonLabel(AUDIT_MAX_KEYS + 1),
+    `Audit first ${AUDIT_MAX_KEYS.toLocaleString()} of ${(AUDIT_MAX_KEYS + 1).toLocaleString()} scanned keys`,
+  );
 });
 
 test('the frontend cap mirrors the backend', () => {

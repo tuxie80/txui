@@ -11,7 +11,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const LIB = 'src-tauri/src/lib.rs';
 const DOC = 'docs/BACKEND.md';
@@ -58,7 +58,11 @@ function documentedNames(): Set<string> {
 describe('docs/BACKEND.md command coverage', () => {
   const commands = registeredCommands();
 
-  test('every registered command appears in the doc', () => {
+  test('every registered command appears in the doc', t => {
+    if (!existsSync(DOC)) {
+      t.skip('docs/BACKEND.md is gitignored in public checkouts');
+      return;
+    }
     const known = documentedNames();
     const missing = commands.filter(c => !known.has(c));
     assert.deepEqual(missing, [],
@@ -66,7 +70,11 @@ describe('docs/BACKEND.md command coverage', () => {
       'Add a row for each — the header count alone hides the gap.');
   });
 
-  test('the header count matches the number actually registered', () => {
+  test('the header count matches the number actually registered', t => {
+    if (!existsSync(DOC)) {
+      t.skip('docs/BACKEND.md is gitignored in public checkouts');
+      return;
+    }
     const doc = readFileSync(DOC, 'utf8');
     const m = doc.match(/^## Commands \((\d+)\)/m);
     assert.ok(m, `${DOC} has no "## Commands (N)" header`);

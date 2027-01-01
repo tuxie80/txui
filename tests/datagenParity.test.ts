@@ -19,6 +19,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PARAMS, generateRows, SCRAMBLE_A_START, SCRAMBLE_M_CAP,
 } from '../src/utils/datagen.ts';
@@ -105,7 +106,7 @@ test('cycle jitter is one seeded draw per row — pinned against Rust', () => {
 
 // ── TS ↔ Rust drift guard (same pattern as tests/sqlGuardDrift.test.ts) ─────
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function rustI64Const(constName: string): number {
   const src = readFileSync(join(ROOT, 'src-tauri/src/commands/datagen.rs'), 'utf8');

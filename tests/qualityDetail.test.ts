@@ -108,7 +108,7 @@ test('cost is shown as soon as bodies are — it is what a change request needs'
   const standard = renderFindings(ALL, { level: 'standard' });
   assert.match(standard, /~721\.03 s/);
   assert.match(standard, /writes blocked 0\.10 s/);
-  assert.match(standard, /14,420,583 rows/);
+  assert.match(standard, /14[,.\u00a0\u202f' ]420[,.\u00a0\u202f' ]583 rows/);
 });
 
 // ── the honesty rule ────────────────────────────────────────────────────────

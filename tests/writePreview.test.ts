@@ -68,10 +68,10 @@ test('a trailing semicolon does not defeat it', () => {
 
 test('the wording states the consequence plainly', () => {
   const p = countPlanFor('DELETE FROM orders WHERE id = 1')!;
-  assert.match(describeBlastRadius(p, 4711), /Affects 4,711 rows of orders/);
+  assert.match(describeBlastRadius(p, 4711), /Affects 4[,.\u00a0\u202f' ]711 rows of orders/);
   assert.match(describeBlastRadius(p, 1), /Affects 1 row of orders/);
   assert.match(describeBlastRadius(p, 0), /would change nothing/);
   assert.match(describeBlastRadius(p, null), /unavailable/);
   const all = countPlanFor('DELETE FROM orders')!;
-  assert.match(describeBlastRadius(all, 90_000), /EVERY row of orders: 90,000/);
+  assert.match(describeBlastRadius(all, 90_000), /EVERY row of orders: 90[,.\u00a0\u202f' ]000/);
 });

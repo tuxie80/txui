@@ -26,7 +26,7 @@ function markdownFiles(root: string): string[] {
   return out;
 }
 
-const docs = [...markdownFiles('docs'), 'README.md', 'AGENTS.md', 'CHANGELOG.md'];
+const docs = [...markdownFiles('docs'), 'README.md', 'AGENTS.md', 'CHANGELOG.md'].filter(existsSync);
 
 describe('documentation image links', () => {
   test('every referenced image file exists', () => {

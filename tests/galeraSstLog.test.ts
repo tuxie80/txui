@@ -72,7 +72,7 @@ describe('parseSstLogLine — real captured lines (MariaDB 11.8.8, rsync SST)', 
     const mid = parseSstLogLine("2026-10-02 12:00:00 0 [Note] WSREP: Receiving IST... 64.0% (12345/19200 events) complete.");
     assert.equal(mid?.phase, 'ist-progress');
     assert.ok(Math.abs((mid?.pct ?? 0) - 0.64) < 1e-9);
-    assert.equal(mid?.detail, 'IST 64.0% — 12,345/19,200 events');
+    assert.equal(mid?.detail, `IST 64.0% — ${(12345).toLocaleString()}/${(19200).toLocaleString()} events`);
   });
 
   test('WSREP state transitions are role signals', () => {

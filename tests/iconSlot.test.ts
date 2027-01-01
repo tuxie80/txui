@@ -14,8 +14,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const SRC = new URL('../src/', import.meta.url).pathname;
+const SRC = fileURLToPath(new URL('../src/', import.meta.url));
 
 function tsxFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap(e => {
@@ -37,7 +38,7 @@ test('no component builds a label by concatenating an icon in front of a name', 
   // idiom as `xplat-skip` in the portability rules.
   const offenders: string[] = [];
   for (const file of tsxFiles(SRC)) {
-    const lines = readFileSync(file, 'utf8').split('\n');
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     lines.forEach((line, i) => {
       if (!jsxPair.test(line) && !templatePair.test(line)) return;
       if (lines.slice(Math.max(0, i - 3), i).some(l => l.includes('icon-slot-skip'))) return;

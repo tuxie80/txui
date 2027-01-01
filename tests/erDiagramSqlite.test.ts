@@ -20,9 +20,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = new URL('..', import.meta.url).pathname;
-const src = readFileSync(join(ROOT, 'src/components/ErDiagram.tsx'), 'utf8');
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const src = readFileSync(join(ROOT, 'src/components/ErDiagram.tsx'), 'utf8').replace(/\r\n/g, '\n');
 
 /** The substring range of one ternary arm, from marker to the next `: is`/fallback. */
 function arm(from: string): string {

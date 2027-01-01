@@ -24,7 +24,7 @@ function fixtureRows(name: string): { statusRows: Row[]; variableRows: Row[] } {
   const text = readFileSync(join(here, 'fixtures', name), 'utf8');
   const statusRows: Row[] = [], variableRows: Row[] = [];
   let section: 'status' | 'vars' = 'status';
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     if (line.startsWith('#')) {
       if (line.includes('VARIABLES')) section = 'vars';
       continue;
@@ -433,7 +433,7 @@ describe('transferState', () => {
     assert.ok(t);
     assert.equal(t.phase, 'catchup');
     assert.equal(t.queueLeft, 12_340);
-    assert.match(t.detail, /12,340 write-sets left to apply/);
+    assert.match(t.detail, /12[,.\u00a0\u202f' ]340 write-sets left to apply/);
   });
 
   test('Joined without a recv-queue reading degrades the countdown, not the card', () => {

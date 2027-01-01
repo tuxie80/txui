@@ -215,7 +215,7 @@ describe('PostgreSQL plan depth (BUFFERS / WAL / SETTINGS / workers)', () => {
     walk(p.root);
     const scan = nodes.find(n => n.stats.relation === 'orders')!;
     assert.deepEqual(scan.stats.buffers, { hit: 100, read: 60000 });
-    assert.equal(scan.metrics['Buffers hit/read'], '100/60,000');
+    assert.equal(scan.metrics['Buffers hit/read'], `100/${(60000).toLocaleString()}`);
     assert.ok(p.metricColumns.includes('Buffers hit/read'));
   });
 

@@ -207,7 +207,7 @@ test('a full snapshot reaches the rules with its provenance attached', () => {
   const f = reviewSchema(snap).findings.find(x => x.id === 'KEY1')!;
   assert.equal(f.evidence![0].source, 'mysql.innodb_table_stats');
   assert.equal(f.evidence![0].age, '1 day old');
-  assert.match(f.evidence![0].value, /5,000,000 rows/);
+  assert.match(f.evidence![0].value, /5[,.\u00a0\u202f' ]000[,.\u00a0\u202f' ]000 rows/);
 });
 
 // ── the PostgreSQL collectors ───────────────────────────────────────────────

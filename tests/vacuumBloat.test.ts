@@ -159,7 +159,7 @@ test('wraparoundSummary names the worst database and the headroom', () => {
   const s = wraparoundSummary(rows);
   assert.match(s, /\bb\b/);
   assert.match(s, /79\.1%/);
-  assert.match(s, /447,483,647/);
+  assert.match(s, /447[,.\u00a0\u202f' ]483[,.\u00a0\u202f' ]647/);
   assert.equal(wraparoundSummary([]), 'No databases report a freeze age.');
 });
 
@@ -225,7 +225,7 @@ test('identifiers that need quoting cannot break out of the action SQL', () => {
 
 test('actionCost states disk and lock consequences before anything runs', () => {
   assert.match(actionCost('vacuum-verbose-analyze', { sizePretty: '120 MB', deadTup: 40000 }),
-    /120 MB.*40,000 dead tuples/);
+    /120 MB.*40[,.\u00a0\u202f' ]000 dead tuples/);
   assert.match(actionCost('vacuum-full', { sizePretty: '120 MB' }), /~120 MB of free disk/);
   assert.match(actionCost('reindex-index', { sizePretty: '45 MB' }), /~45 MB of free disk/);
   // No size known: the text says what it can and does not invent a number.

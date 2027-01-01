@@ -23,7 +23,7 @@ function fixtureRows(name: string): { statusRows: Row[]; variableRows: Row[] } {
   const text = readFileSync(join(here, 'fixtures', name), 'utf8');
   const statusRows: Row[] = [], variableRows: Row[] = [];
   let section: 'status' | 'vars' = 'status';
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     if (line.startsWith('#')) {
       if (line.includes('VARIABLES')) section = 'vars';
       continue;

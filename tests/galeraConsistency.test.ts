@@ -66,7 +66,7 @@ describe('compareConsistency', () => {
     assert.equal(v.groups.length, 1);
     assert.match(v.summary, /Match — all 3 nodes identical/);
     assert.match(v.summary, /checksum 12345/);
-    assert.match(v.summary, /5,000 rows/);
+    assert.match(v.summary, /5[,.\u00a0\u202f' ]000 rows/);
   });
 
   test('one node off the majority is named divergent', () => {
@@ -133,7 +133,7 @@ describe('formatConsistencyReport', () => {
     ]);
     const text = formatConsistencyReport('galera_smoke.cc_test', 'sample', SAMPLE_SIZE_DEFAULT, v);
     assert.match(text, /galera_smoke\.cc_test/);
-    assert.match(text, /sample \(first 10,000 rows by PK\)/);
+    assert.match(text, /sample \(first 10[,.\u00a0\u202f' ]000 rows by PK\)/);
     assert.match(text, /MISMATCH/);
     assert.match(text, /galera1/);
     assert.match(text, /galera2/);

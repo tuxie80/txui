@@ -314,7 +314,7 @@ test('weights read in the unit they are actually in', () => {
   assert.equal(formatWeight(0.42, 'time'), '0.42 ms');
   assert.equal(formatWeight(31.24, 'time'), '31.2 ms');
   assert.equal(formatWeight(4200, 'time'), '4.20 s');
-  assert.match(formatWeight(18400, 'cost'), /^cost 18,400$/);
+  assert.match(formatWeight(18400, 'cost'), /^cost 18[,.\u00a0\u202f' ]400$/);
 });
 
 test('row counts compact without lying about magnitude', () => {

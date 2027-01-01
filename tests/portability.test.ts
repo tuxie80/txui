@@ -36,9 +36,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PLATFORM_FEATURES } from '../src/utils/platformCaps.ts';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const relPath = (file: string) => relative(ROOT, file).replace(/\\/g, '/');
 
 function walk(dir: string, exts: string[]): string[] {
   const out: string[] = [];
@@ -75,7 +77,7 @@ test('a platform branch in the backend handles every platform, or is registered'
   const offenders: string[] = [];
 
   for (const file of files) {
-    const rel = relative(ROOT, file);
+    const rel = relPath(file);
     const src = readFileSync(file, 'utf8');
     const gates = [...src.matchAll(/#\[cfg\(([^\]]+)\)\]/g)].map(m => m[1]);
     if (gates.length === 0) continue;
@@ -120,7 +122,7 @@ const GLYPH_OWNERS = ['src/utils/platform.ts', 'src/utils/platformCaps.ts'];
 test('no Mac-only glyph is printed outside the shortcut table', () => {
   const offenders: string[] = [];
   for (const file of walk(join(ROOT, 'src'), ['.ts', '.tsx'])) {
-    const rel = relative(ROOT, file);
+    const rel = relPath(file);
     if (GLYPH_OWNERS.includes(rel)) continue;
     const code = stripComments(readFileSync(file, 'utf8'));
     // ⌘ ⌥ ⇧ — the three that name keys a Windows or Linux keyboard has not
@@ -136,7 +138,7 @@ test('no Mac-only glyph is printed outside the shortcut table', () => {
 test('the platform is detected in exactly one place', () => {
   const offenders: string[] = [];
   for (const file of walk(join(ROOT, 'src'), ['.ts', '.tsx'])) {
-    const rel = relative(ROOT, file);
+    const rel = relPath(file);
     if (rel === 'src/utils/platform.ts') continue;
     if (/navigator\.(userAgent|platform|userAgentData)/.test(stripComments(readFileSync(file, 'utf8')))) {
       offenders.push(rel);
@@ -160,7 +162,7 @@ test('the backend never hardcodes /tmp in shipping code', () => {
   // problem — it never runs on Windows and it ships to nobody.
   const offenders: string[] = [];
   for (const file of walk(join(ROOT, 'src-tauri/src'), ['.rs'])) {
-    const rel = relative(ROOT, file).replace(/^src-tauri\//, '');
+    const rel = relPath(file).replace(/^src-tauri\//, '');
     if (TMP_OK.includes(rel)) continue;
     const shipping = readFileSync(file, 'utf8').split(/#\[cfg\(test\)\]/)[0];
     if (/"\/tmp[/"]/.test(shipping)) offenders.push(rel);
@@ -213,7 +215,7 @@ test('the checker\'s escape hatch stays countable', () => {
   for (const f of files) {
     const src = readFileSync(f, 'utf8');
     const n = (src.match(/xplat-skip/g) ?? []).length;
-    if (n) uses.push(`${relative(ROOT, f)} × ${n}`);
+    if (n) uses.push(`${relPath(f)} × ${n}`);
   }
   assert.deepEqual(uses, ['src-tauri/src/db/ssh.rs × 1'],
     'a new xplat-skip means a new unverifiable branch — justify it here');
@@ -239,7 +241,7 @@ const DIALOG_OWNERS = [
 test('no native script dialog is called outside utils/appDialog.ts', () => {
   const offenders: string[] = [];
   for (const file of walk(join(ROOT, 'src'), ['.ts', '.tsx'])) {
-    const rel = relative(ROOT, file);
+    const rel = relPath(file);
     if (DIALOG_OWNERS.includes(rel)) continue;
     // Comments are stripped: a comment documenting the bug is not a call site.
     const code = stripComments(readFileSync(file, 'utf8'));

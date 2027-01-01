@@ -364,7 +364,7 @@ function mgrFixture(name: string): {
   const out = { memberCols: [] as string[], memberRows: [] as string[][],
     statsCols: [] as string[], statsRows: [] as string[][],
     identity: undefined as string[] | undefined };
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     if (line.startsWith('#')) {
       if (line.includes('MEMBERS')) section = 'members-head';
       else if (line.includes('STATS')) section = 'stats-head';

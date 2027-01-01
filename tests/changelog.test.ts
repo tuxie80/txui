@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseChangelog } from '../src/utils/changelog.ts';
 
-const REAL = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
+const REAL = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 test('the Unreleased section never appears', () => {
   const releases = parseChangelog(REAL);

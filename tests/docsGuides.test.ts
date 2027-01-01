@@ -33,15 +33,23 @@ const section = sectionStart >= 0 ? html.slice(sectionStart, sectionEnd) : '';
 describe('user guides in the generated help site', () => {
   test('the Guides section exists and every guide is in it and in the nav', () => {
     assert.ok(section, `no <section id="guides"> in docs/index.html — ${REBUILD}`);
-    assert.ok(guides.includes('first-steps'), 'first-steps.md missing from docs/user-guide/');
-    for (const id of guides) {
+    const ids = guides.length > 0
+      ? guides
+      : [...section.matchAll(/id="guide-([a-z0-9-]+)"/g)].map(m => m[1]);
+    assert.ok(ids.includes('first-steps'),
+      guides.length > 0 ? 'first-steps.md missing from docs/user-guide/' : 'guide-first-steps missing from docs/index.html');
+    for (const id of ids) {
       assert.ok(section.includes(`id="guide-${id}"`), `guide "${id}" not rendered — ${REBUILD}`);
       assert.ok(html.includes(`href="#guide-${id}"`), `guide "${id}" not linked in the nav — ${REBUILD}`);
     }
   });
 
   test('first-steps renders first — it is the newbie entry point', () => {
-    const positions = guides.map(id => [id, section.indexOf(`id="guide-${id}"`)]);
+    const ids = guides.length > 0
+      ? guides
+      : [...section.matchAll(/id="guide-([a-z0-9-]+)"/g)].map(m => m[1]);
+    const positions = ids.map(id => [id, section.indexOf(`id="guide-${id}"`)] as const);
+    assert.ok(positions.length > 0, `no rendered guides in docs/index.html — ${REBUILD}`);
     for (const [id, pos] of positions) assert.ok(pos > 0, `guide "${id}" missing from section`);
     const first = positions.reduce((a, b) => (b[1] < a[1] ? b : a))[0];
     assert.equal(first, 'first-steps', `first guide on the page is "${first}", expected first-steps`);

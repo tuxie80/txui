@@ -100,7 +100,7 @@ test('AUTO_INCREMENT headroom escalates with how much is gone', () => {
   assert.equal(at(1_000_000_000)?.severity, 'yellow');   // 23%
   assert.equal(at(2_500_000_000)?.severity, 'orange');   // 58%
   assert.equal(at(4_000_000_000)?.severity, 'red');      // 93%
-  assert.match(at(4_000_000_000)!.detail, /4,294,967,295/);
+  assert.match(at(4_000_000_000)!.detail, /4[,.\u00a0\u202f' ]294[,.\u00a0\u202f' ]967[,.\u00a0\u202f' ]295/);
 });
 
 // ── §2/§6 column shape ──────────────────────────────────────────────────────

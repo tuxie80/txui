@@ -12,10 +12,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PLUGIN_MENU } from '../src/utils/pluginMenu.ts';
 import { ENGINE_CAPS } from '../src/utils/engineCaps.ts';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const tabs = readFileSync(join(ROOT, 'src/components/QueryTabs.tsx'), 'utf8');
 
 /** Panel ids the frontend knows about. */

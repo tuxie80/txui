@@ -37,7 +37,7 @@ test('summary: truncation says the cap and the total', () => {
     total: 12000, scanned: 5000, truncated: true,
     points: [pt('a', 1, 1)],
   }));
-  assert.match(s, /capped at 5,000 of 12,000 members/);
+  assert.match(s, /capped at 5[,.\u00a0\u202f' ]000 of 12[,.\u00a0\u202f' ]000 members/);
 });
 
 test('summary: clean full resolve and empty key', () => {

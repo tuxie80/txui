@@ -129,6 +129,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Lint and test frontend
+        run: |
+          npm run lint
+          npm test
+
       # ── Release notes: pull the matching section out of CHANGELOG ───
       # On a tag push the version is vX.Y.Z → the "## [X.Y.Z]" section; on a
       # manual run (no tag) it falls back to the "## [Unreleased]" section.

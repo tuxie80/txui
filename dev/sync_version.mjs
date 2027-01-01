@@ -15,7 +15,7 @@
 // tests/versionSync.test.ts runs the check mode's assertions on every
 // `npm test`, so drift fails loudly even without running this script.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
 const SEMVER = /^\d+\.\d+\.\d+$/;
@@ -39,8 +39,8 @@ const CONSUMERS = [
   {
     file: 'src-tauri/Cargo.lock',
     // Only the local crate's own block — never a dependency's version.
-    read: t => t.match(/^name = "app"\nversion = "([^"]+)"/m)?.[1] ?? null,
-    write: (t, v) => t.replace(/^(name = "app"\n)version = "[^"]+"/m, `$1version = "${v}"`),
+    read: t => t.match(/^name = "app"\r?\nversion = "([^"]+)"/m)?.[1] ?? null,
+    write: (t, v) => t.replace(/^(name = "app"\r?\n)version = "[^"]+"/m, `$1version = "${v}"`),
   },
   {
     file: 'README.md',
@@ -49,11 +49,13 @@ const CONSUMERS = [
   },
   {
     file: 'AGENTS.md',
+    optional: true,
     read: t => t.match(/^Current version: \*\*([^*]+)\*\*/m)?.[1] ?? null,
     write: (t, v) => t.replace(/^Current version: \*\*[^*]+\*\*/m, `Current version: **${v}**`),
   },
   {
     file: 'site/index.html',
+    optional: true,
     // The website's brand badge and footer — ">vX.Y.Z<" appears twice.
     read: t => t.match(/>v(\d+\.\d+\.\d+)</)?.[1] ?? null,
     write: (t, v) => t.replaceAll(/>v\d+\.\d+\.\d+</g, `>v${v}<`),
@@ -71,7 +73,10 @@ const arg = process.argv[2];
 if (!arg) {
   // ── check mode ────────────────────────────────────────────────────────────
   let drift = 0;
+  let checked = 0;
   for (const c of CONSUMERS) {
+    if (c.optional && !existsSync(c.file)) continue;
+    checked++;
     const v = c.read(readFileSync(c.file, 'utf8'));
     if (v !== current) {
       console.error(`DRIFT: ${c.file} says ${v ?? '(unreadable)'}, package.json says ${current}`);
@@ -82,7 +87,7 @@ if (!arg) {
     console.error('Run: npm run version:sync -- <version>  (or fix the files above)');
     process.exit(1);
   }
-  console.log(`version ${current} — all ${CONSUMERS.length} consumers in sync`);
+  console.log(`version ${current} — all ${checked} consumers in sync`);
   process.exit(0);
 }
 
@@ -97,6 +102,7 @@ if (arg === current) {
 }
 
 for (const c of CONSUMERS) {
+  if (c.optional && !existsSync(c.file)) continue;
   const t = readFileSync(c.file, 'utf8');
   if (c.read(t) === null) {
     console.error(`cannot locate a version in ${c.file} — refusing to guess`);
@@ -107,14 +113,15 @@ for (const c of CONSUMERS) {
 writeFileSync('package.json',
   readFileSync('package.json', 'utf8').replace(/"version": "[^"]+"/, `"version": "${arg}"`));
 for (const c of CONSUMERS) {
+  if (c.optional && !existsSync(c.file)) continue;
   writeFileSync(c.file, c.write(readFileSync(c.file, 'utf8'), arg));
 }
 
 // CHANGELOG: the Unreleased working section becomes the release, dated today.
 const cl = readFileSync('CHANGELOG.md', 'utf8');
-if (/^## \[Unreleased\]$/m.test(cl)) {
+if (/^## \[Unreleased\]\r?$/m.test(cl)) {
   writeFileSync('CHANGELOG.md',
-    cl.replace(/^## \[Unreleased\]$/m, `## [${arg}] - ${today}`));
+    cl.replace(/^## \[Unreleased\](\r?)$/m, `## [${arg}] - ${today}$1`));
   console.log(`CHANGELOG.md: [Unreleased] → [${arg}] - ${today}`);
 } else {
   console.log('CHANGELOG.md: no [Unreleased] section — header left as-is');

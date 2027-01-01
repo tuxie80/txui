@@ -439,7 +439,7 @@ const targets = [
     operators: () => { throw new Error('authoritative resumable progress did not short-circuit profiles'); },
   }), {
     assert: ({ html, calls }) => {
-      for (const text of ['resumable index operation · paused', '42.5%', '8,192 pages', '3 min']) {
+      for (const text of ['resumable index operation · paused', '42.5%', `${(8192).toLocaleString()} pages`, '3 min']) {
         if (!html.includes(text)) return `missing ${text}`;
       }
       if (calls.filter(c => c.cmd === 'monitor_query').length !== 2) return 'resumable precedence issued unnecessary probes';
@@ -455,7 +455,7 @@ const targets = [
     operators: () => { throw new Error('online events did not take precedence over operator estimates'); },
   }), {
     assert: ({ html }) => {
-      for (const text of ['stage 1 · base object build', '1,250 rows inserted', 'partition 3', 'no server estimate']) {
+      for (const text of ['stage 1 · base object build', `${(1250).toLocaleString()} rows inserted`, 'partition 3', 'no server estimate']) {
         if (!html.includes(text)) return `missing ${text}`;
       }
       if (html.includes('stage 2') || html.includes('>done<')) return 'uncorrelated or old event leaked into the watch';
@@ -466,7 +466,7 @@ const targets = [
     operators: result([[1, 'Table Scan', 500, 1000, 2000, 100]]),
   }), {
     assert: ({ html }) => {
-      for (const text of ['Table Scan · estimated operator progress', '50.0%', '500 / 1,000 rows', 'not total DDL completion']) {
+      for (const text of ['Table Scan · estimated operator progress', '50.0%', `500 / ${(1000).toLocaleString()} rows`, 'not total DDL completion']) {
         if (!html.includes(text)) return `missing ${text}`;
       }
     },

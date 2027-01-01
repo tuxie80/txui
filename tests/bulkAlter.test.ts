@@ -127,7 +127,7 @@ test('a rebuilding plan warns, with the table AND row count', () => {
   const w = planWarning(plan, findField('engine'));
   assert.ok(w);
   assert.match(w, /2 tables will be REBUILT/);
-  assert.match(w, /5,000,000 rows/);
+  assert.match(w, /5[,.\u00a0\u202f' ]000[,.\u00a0\u202f' ]000 rows/);
   assert.match(w, /no transaction to roll this back/i);
   assert.match(w, /backup/i);
 });
