@@ -1,6 +1,6 @@
 # TxUI
 
-![Version](https://img.shields.io/badge/version-1.6.1-blue)
+![Version](https://img.shields.io/badge/version-1.7.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-lightgrey)
 ![Tauri](https://img.shields.io/badge/Tauri-2-ffc131?logo=tauri&logoColor=white)
@@ -59,9 +59,9 @@ brew install --cask tuxie80/tap/txui
 
 - **MySQL / MariaDB / Percona** — full DBA tooling, process/thread progress, replication, Galera and Group Replication dashboards, maintenance, routines and playground scenarios.
 - **PostgreSQL** — workload investigations correlating statement deltas, waits and incidents; graphical plans, LISTEN/NOTIFY, COPY, routines, vacuum/bloat and replication tools.
-- **Redis** — standalone, Cluster and Sentinel connections; MOVED/ASK routing, cluster-wide scans, master discovery and failover rediscovery; key browser, audits and tuner.
+- **Redis** — standalone, Cluster and Sentinel connections with native Rustls TLS; MOVED/ASK routing, cluster-wide scans, master discovery and failover rediscovery; bounded results, key browser, audits and tuner.
 - **ClickHouse** — HTTP SQL sessions, allowlisted session settings, `system.*` DBA views, dictionary editing, tuner and Geo types.
-- **DuckDB 2.0** — local files and `:memory:`, explicit file creation, spatial support, plus authenticated **Quack remote** connections with TLS fingerprint pinning and cancellation.
+- **DuckDB 2.0** — local files and `:memory:` with multi-result-set execution, explicit file creation, spatial support, statically linked Parquet & JSON extensions, plus authenticated **Quack remote** connections with TLS fingerprint pinning and cancellation.
 - **SQL Server** — T-SQL editor and full DBA tooling, including Query Store plan history, regression ranking and plan forcing.
 - **SQLite and Parquet** — full local SQL on SQLite; deep read-only Parquet file/dataset inspection, page indexes, nested data and GeoParquet.
 - **MongoDB** — deliberately scoped: database/collection tree, find editor, aggregation, explain, JSON grid and GeoJSON.
@@ -82,7 +82,7 @@ brew install --cask tuxie80/tap/txui
 - **Schema tooling** — ER diagrams, schema/data/result/script compare with Migration Cockpit handoffs, documenter, routines, table designer and virtual foreign keys.
 - **Data in and out** — native two-pass SQL script runner (`.sql`, `.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`, `.zip`, `.tar.*` with no external client or shell), CSV/spreadsheet import, native PostgreSQL COPY, and a deterministic data generator with schema kits and uniqueness controls.
 - **Fleet operations** — multi-server execution, replica-set and fleet checks, immutable audit log, query history, saved queries and incident timelines.
-- **Safety by default** — production confirmations and server-side hard limits, dialect-aware write guards in Rust, driver-level read-only enforcement, SSH tunnels and an optional encrypted Safe Vault.
+- **Safety by default** — production confirmations and server-side hard limits, 106-vector cross-tier dialect-aware write guards in Rust and TypeScript, driver-level read-only enforcement, per-panel error isolation, SSH tunnels with strict host-key verification and an optional Argon2id + AES-256-GCM Safe Vault.
 - **One app on all three desktops** — native menus and the same behavior on macOS, Windows and Linux.
 
 ## Tested versions
