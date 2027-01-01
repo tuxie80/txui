@@ -62,7 +62,7 @@ const BASELINE_WRITE: &[&str] = &[
     "zmpop", "zpopmax", "zpopmin", "zrangestore", "zrem", "zremrangebylex",
     "zremrangebyrank", "zremrangebyscore", "zunionstore",
     // Not in @write but unmistakably mutating:
-    "eval", "evalsha", "fcall", "script|load", "script|flush",
+    "eval", "evalsha", "fcall", "publish", "spublish", "script|load", "script|flush",
 ];
 
 /// Commands that change SERVER state. Hand-curated rather than taken from
@@ -70,6 +70,7 @@ const BASELINE_WRITE: &[&str] = &[
 /// `LASTSAVE`, `SLOWLOG GET` and the whole `LATENCY` read family.
 const BASELINE_ADMIN: &[&str] = &[
     "acl|deluser", "acl|load", "acl|save", "acl|setuser",
+    "auth",
     "backup|abort", "backup|cleanup", "backup|seal", "backup|start",
     "bgrewriteaof", "bgsave", "save",
     "client|kill", "client|no-evict", "client|no-touch", "client|pause",
@@ -80,10 +81,10 @@ const BASELINE_ADMIN: &[&str] = &[
     "cluster|replicate", "cluster|reset", "cluster|saveconfig",
     "cluster|set-config-epoch", "cluster|setslot", "cluster|syncslots",
     "config|resetstat", "config|rewrite", "config|set",
-    "debug", "failover",
+    "debug", "failover", "hello",
     "hotkeys|reset", "hotkeys|start", "hotkeys|stop",
-    "latency|reset", "module|load", "module|loadex", "module|unload",
-    "pfselftest", "psync", "replconf", "replicaof", "slaveof",
+    "latency|reset", "memory|purge", "module|load", "module|loadex", "module|unload",
+    "pfselftest", "psync", "quit", "replconf", "replicaof", "select", "slaveof",
     "shutdown", "slowlog|reset", "sync", "swapdb",
     "subscribe", "psubscribe", "ssubscribe", "monitor",
 ];
@@ -113,7 +114,7 @@ const SAFE_SUBCOMMANDS: &[&str] = &[
     "hotkeys|get",
     "latency|doctor", "latency|graph", "latency|histogram", "latency|history",
     "latency|latest", "latency|help",
-    "memory|doctor", "memory|malloc-stats", "memory|purge", "memory|stats",
+    "memory|doctor", "memory|malloc-stats", "memory|stats",
     "memory|usage", "memory|help",
     "module|list", "module|help",
     "object|encoding", "object|freq", "object|idletime", "object|refcount", "object|help",
@@ -128,14 +129,14 @@ const SAFE_SUBCOMMANDS: &[&str] = &[
 /// Plain read commands. Listed explicitly so an UNKNOWN command can safely
 /// default to "write" instead of being waved through.
 const KNOWN_READ: &[&str] = &[
-    "auth", "bitcount", "bitpos", "dbsize", "dump", "echo", "eval_ro",
+    "bitcount", "bitpos", "dbsize", "dump", "echo", "eval_ro",
     "evalsha_ro", "exists", "expiretime", "fcall_ro", "geodist", "geohash",
-    "geopos", "geosearch", "get", "getbit", "getrange", "hello", "hexists",
+    "geopos", "geosearch", "get", "getbit", "getrange", "hexists",
     "hexpiretime", "hget", "hgetall", "hkeys", "hlen", "hmget", "hpexpiretime",
     "hpttl", "hrandfield", "hscan", "hstrlen", "httl", "hvals", "info", "keys",
     "lastsave", "lcs", "lindex", "llen", "lolwut", "lpos", "lrange", "mget",
-    "pexpiretime", "pfcount", "ping", "pttl", "publish", "quit", "randomkey",
-    "role", "scan", "scard", "sdiff", "select", "sinter", "sintercard",
+    "pexpiretime", "pfcount", "ping", "pttl", "randomkey",
+    "role", "scan", "scard", "sdiff", "sinter", "sintercard",
     "sismember", "smembers", "smismember", "sort_ro", "srandmember", "sscan",
     "strlen", "substr", "sunion", "time", "touch", "ttl", "type", "unsubscribe",
     "punsubscribe", "sunsubscribe", "wait", "waitaof", "xautoclaim_ro", "xlen",
@@ -277,8 +278,8 @@ pub fn check_prod_limits(guard: &crate::state::SessionGuard, line: &str) -> Resu
         return Err(format!(
             "blocked on prod: {name} erases the entire keyspace — enable 'Allow destructive DDL' on the connection to permit"));
     }
-    // Server-level destruction / takeover.
-    if matches!(cmd.as_str(), "shutdown" | "replicaof" | "slaveof" | "failover" | "debug")
+    // Server-level destruction / takeover / synchronous blocking save.
+    if matches!(cmd.as_str(), "shutdown" | "replicaof" | "slaveof" | "failover" | "debug" | "save")
         && !guard.prod_allow_ddl
     {
         return Err(format!(
@@ -298,7 +299,9 @@ pub fn check_prod_limits(guard: &crate::state::SessionGuard, line: &str) -> Resu
     if cmd == "cluster" {
         if let Some(sub) = args.get(1) {
             if matches!(sub.to_ascii_lowercase().as_str(),
-                        "reset" | "failover" | "forget" | "setslot" | "delslots" | "delslotsrange")
+                        "reset" | "failover" | "forget" | "setslot"
+                        | "delslots" | "delslotsrange" | "flushslots"
+                        | "addslots" | "addslotsrange" | "meet" | "replicate")
                 && !guard.prod_allow_ddl
             {
                 return Err(format!("blocked on prod: {name} changes cluster topology — enable 'Allow destructive DDL' on the connection to permit"));
@@ -316,10 +319,11 @@ pub fn check_prod_limits(guard: &crate::state::SessionGuard, line: &str) -> Resu
     let reconfigures = match cmd.as_str() {
         "config" => sub == "set" || sub == "resetstat" || sub == "rewrite",
         "acl"    => matches!(sub.as_str(), "setuser" | "deluser" | "load" | "save"),
+        "client" => matches!(sub.as_str(), "pause" | "kill"),
         "script" => sub == "flush",
-        // FUNCTION LOAD installs server-side code; FUNCTION FLUSH erases it.
+        // FUNCTION LOAD/RESTORE installs server-side code; FUNCTION FLUSH erases it.
         // FUNCTION LIST/DUMP/STATS remain inspection.
-        "function" => sub == "flush" || sub == "load",
+        "function" => matches!(sub.as_str(), "flush" | "load" | "restore"),
         // MODULE UNLOAD can take the server down with it — but MODULE LIST
         // is inspection, which is most of what anyone does on prod.
         "module" => matches!(sub.as_str(), "load" | "loadex" | "unload"),
@@ -542,6 +546,33 @@ mod prod_border_tests {
             assert!(msg.contains("enable"), "no way out offered: {msg}");
         }
     }
+
+    #[test]
+    fn newly_guarded_disruptive_commands_are_stopped_on_prod() {
+        for line in [
+            "FUNCTION RESTORE payload",
+            "CLUSTER FLUSHSLOTS",
+            "CLUSTER ADDSLOTS 0 1 2",
+            "CLUSTER ADDSLOTSRANGE 0 10",
+            "CLUSTER MEET 10.0.0.2 6379",
+            "CLUSTER REPLICATE nodeid123",
+            "CLIENT PAUSE 5000",
+            "CLIENT KILL ID 42",
+            "SAVE",
+        ] {
+            assert!(check_prod_limits(&prod(), line).is_err(), "allowed on prod: {line}");
+        }
+        // Inspection neighbors remain allowed on prod.
+        for line in ["CLIENT LIST", "CLIENT INFO", "CLUSTER INFO", "FUNCTION LIST", "BGSAVE"] {
+            assert!(check_prod_limits(&prod(), line).is_ok(), "blocked on prod: {line}");
+        }
+        // Opt-out allows them deliberately.
+        let mut g = prod();
+        g.prod_allow_ddl = true;
+        for line in ["FUNCTION RESTORE payload", "CLUSTER FLUSHSLOTS", "CLIENT PAUSE 100", "SAVE"] {
+            assert!(check_prod_limits(&g, line).is_ok(), "opt-out failed: {line}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -693,5 +724,20 @@ mod tests {
         assert_eq!(split_args("SCAN 0 MATCH user:* COUNT 100").unwrap(),
                    vec!["SCAN", "0", "MATCH", "user:*", "COUNT", "100"]);
         assert_eq!(split_args("XADD s * f v").unwrap()[2], "*");
+    }
+
+    #[test]
+    fn publish_memory_purge_and_session_mutators_are_not_reads() {
+        assert_eq!(cls("PUBLISH chan msg"), Class::Write);
+        assert_eq!(cls("SPUBLISH chan msg"), Class::Write);
+        assert_eq!(cls("MEMORY PURGE"), Class::Admin);
+        assert_eq!(cls("AUTH admin secret"), Class::Admin);
+        assert_eq!(cls("HELLO 3 AUTH admin secret"), Class::Admin);
+        assert_eq!(cls("SELECT 2"), Class::Admin);
+        assert_eq!(cls("QUIT"), Class::Admin);
+        // Safe MEMORY inspection subcommands remain reads.
+        assert_eq!(cls("MEMORY USAGE k"), Class::Read);
+        assert_eq!(cls("MEMORY STATS"), Class::Read);
+        assert_eq!(cls("MEMORY DOCTOR"), Class::Read);
     }
 }

@@ -83,7 +83,9 @@ pub async fn vault_disable(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<(), crate::apperror::AppError> {
-    secretstore::disable(&state.data_dir, &password)?;
+    let dir = state.data_dir.clone();
+    let password = zeroize::Zeroizing::new(password);
+    tokio::task::spawn_blocking(move || secretstore::disable(&dir, &password)).await??;
     adopt_into_state(&state).await?;
     Ok(())
 }
@@ -97,8 +99,14 @@ pub async fn vault_export(
     password: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<usize, crate::apperror::AppError> {
-    let pw = password.as_deref().filter(|p| !p.is_empty());
-    secretstore::export_copy(&state.data_dir, &path, pw).map_err(Into::into)
+    let dir = state.data_dir.clone();
+    let password = password.map(zeroize::Zeroizing::new);
+    let count = tokio::task::spawn_blocking(move || {
+        let pw = password.as_deref().map(String::as_str).filter(|p| !p.is_empty());
+        secretstore::export_copy(&dir, &path, pw)
+    })
+    .await??;
+    Ok(count)
 }
 
 /// Merge another vault file in. Connections arrive with fresh ids, so this
@@ -109,8 +117,12 @@ pub async fn vault_import(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<ImportSummary, crate::apperror::AppError> {
-    let summary =
-        secretstore::import_file(&state.data_dir, &path, &password)?;
+    let dir = state.data_dir.clone();
+    let password = zeroize::Zeroizing::new(password);
+    let summary = tokio::task::spawn_blocking(move || {
+        secretstore::import_file(&dir, &path, &password)
+    })
+    .await??;
     adopt_into_state(&state).await?;
     Ok(summary)
 }

@@ -49,12 +49,12 @@ export const REDIS_WRITE_COMMANDS: readonly string[] = [
   'zmpop', 'zpopmax', 'zpopmin', 'zrangestore', 'zrem', 'zremrangebylex',
   'zremrangebyrank', 'zremrangebyscore', 'zunionstore',
   // Not in @write but unmistakably mutating:
-  'eval', 'evalsha', 'fcall', 'script|load', 'script|flush',
+  'eval', 'evalsha', 'fcall', 'publish', 'spublish', 'script|load', 'script|flush',
 ];
 
 /** Server-state changers — mirror of redisguard's BASELINE_ADMIN. */
 export const REDIS_ADMIN_COMMANDS: readonly string[] = [
-  'acl|deluser', 'acl|load', 'acl|save', 'acl|setuser',
+  'acl|deluser', 'acl|load', 'acl|save', 'acl|setuser', 'auth',
   'backup|abort', 'backup|cleanup', 'backup|seal', 'backup|start',
   'bgrewriteaof', 'bgsave', 'save',
   'client|kill', 'client|no-evict', 'client|no-touch', 'client|pause',
@@ -65,10 +65,10 @@ export const REDIS_ADMIN_COMMANDS: readonly string[] = [
   'cluster|replicate', 'cluster|reset', 'cluster|saveconfig',
   'cluster|set-config-epoch', 'cluster|setslot', 'cluster|syncslots',
   'config|resetstat', 'config|rewrite', 'config|set',
-  'debug', 'failover',
+  'debug', 'failover', 'hello',
   'hotkeys|reset', 'hotkeys|start', 'hotkeys|stop',
-  'latency|reset', 'module|load', 'module|loadex', 'module|unload',
-  'pfselftest', 'psync', 'replconf', 'replicaof', 'slaveof',
+  'latency|reset', 'memory|purge', 'module|load', 'module|loadex', 'module|unload',
+  'pfselftest', 'psync', 'quit', 'replconf', 'replicaof', 'select', 'slaveof',
   'shutdown', 'slowlog|reset', 'sync', 'swapdb',
   'subscribe', 'psubscribe', 'ssubscribe', 'monitor',
 ];
@@ -96,7 +96,7 @@ export const REDIS_SAFE_SUBCOMMANDS: readonly string[] = [
   'hotkeys|get',
   'latency|doctor', 'latency|graph', 'latency|histogram', 'latency|history',
   'latency|latest', 'latency|help',
-  'memory|doctor', 'memory|malloc-stats', 'memory|purge', 'memory|stats',
+  'memory|doctor', 'memory|malloc-stats', 'memory|stats',
   'memory|usage', 'memory|help',
   'module|list', 'module|help',
   'object|encoding', 'object|freq', 'object|idletime', 'object|refcount', 'object|help',
@@ -110,14 +110,14 @@ export const REDIS_SAFE_SUBCOMMANDS: readonly string[] = [
 
 /** Plain reads — mirror of redisguard's KNOWN_READ. */
 export const REDIS_KNOWN_READ: readonly string[] = [
-  'auth', 'bitcount', 'bitpos', 'dbsize', 'dump', 'echo', 'eval_ro',
+  'bitcount', 'bitpos', 'dbsize', 'dump', 'echo', 'eval_ro',
   'evalsha_ro', 'exists', 'expiretime', 'fcall_ro', 'geodist', 'geohash',
-  'geopos', 'geosearch', 'get', 'getbit', 'getrange', 'hello', 'hexists',
+  'geopos', 'geosearch', 'get', 'getbit', 'getrange', 'hexists',
   'hexpiretime', 'hget', 'hgetall', 'hkeys', 'hlen', 'hmget', 'hpexpiretime',
   'hpttl', 'hrandfield', 'hscan', 'hstrlen', 'httl', 'hvals', 'info', 'keys',
   'lastsave', 'lcs', 'lindex', 'llen', 'lolwut', 'lpos', 'lrange', 'mget',
-  'pexpiretime', 'pfcount', 'ping', 'pttl', 'publish', 'quit', 'randomkey',
-  'role', 'scan', 'scard', 'sdiff', 'select', 'sinter', 'sintercard',
+  'pexpiretime', 'pfcount', 'ping', 'pttl', 'randomkey',
+  'role', 'scan', 'scard', 'sdiff', 'sinter', 'sintercard',
   'sismember', 'smembers', 'smismember', 'sort_ro', 'srandmember', 'sscan',
   'strlen', 'substr', 'sunion', 'time', 'touch', 'ttl', 'type', 'unsubscribe',
   'punsubscribe', 'sunsubscribe', 'wait', 'waitaof', 'xautoclaim_ro', 'xlen',

@@ -130,22 +130,28 @@ pub fn parse_json_records(
 
 fn temp_csv_for(src: &Path) -> PathBuf {
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("import");
-    // Process id keeps two TxUI windows converting the same file apart.
+    // Process id + random UUID prevent collisions and symlink pre-creation
+    // races in the shared system temp directory.
     let safe: String = stem.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .take(60)
         .collect();
-    std::env::temp_dir().join(format!("txui-import-{}-{safe}.csv", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "txui-import-{}-{}-{safe}.csv",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple(),
+    ))
 }
 
 fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()> {
     // Owner-only from the first byte (WP-12 12.4): this is the user's data —
     // possibly PII — sitting in the SHARED system temp dir, and every other
-    // persistence path in the app is 0600. Windows temp dirs are per-user by
-    // ACL, so the unix gate mirrors the codebase's other permission code.
+    // persistence path in the app is 0600. `create_new(true)` uses O_EXCL /
+    // CREATE_NEW so a pre-existing file or symlink at the path is never
+    // overwritten or followed.
     let file = {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -194,8 +200,128 @@ pub fn cleanup_temp_csv(path: &Path) {
 /// import it feeds. Past this the honest answer is "convert it outside", not a
 /// window that stops responding.
 pub const MAX_CONVERT_ROWS: usize = 1_000_000;
+/// Maximum input file size accepted for in-memory JSON/spreadsheet conversion.
+pub const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum total uncompressed size across all ZIP entries in `.xlsx`/`.xlsm`/`.ods`.
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum worksheet width / cell count accepted before materializing cells.
+pub const MAX_SHEET_COLS: usize = 4_096;
+pub const MAX_SHEET_CELLS: u64 = 20_000_000;
+
+fn check_file_size(path: &Path, max_bytes: u64) -> Result<u64> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("could not inspect {}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        bail!(
+            "{} is {} bytes — exceeds the {} MiB conversion limit. Convert it to CSV outside TxUI.",
+            path.display(),
+            meta.len(),
+            max_bytes / (1024 * 1024),
+        );
+    }
+    Ok(meta.len())
+}
+
+/// Parse an A1-style cell coordinate (e.g. `XFD1048576`) into `(row, col)` (1-based).
+fn parse_a1_cell(coord: &str) -> Option<(u64, u64)> {
+    let mut col: u64 = 0;
+    let mut row: u64 = 0;
+    let mut seen_col = false;
+    let mut seen_row = false;
+    for ch in coord.trim().bytes() {
+        if ch.is_ascii_alphabetic() && !seen_row {
+            seen_col = true;
+            col = col.checked_mul(26)?.checked_add(u64::from(ch.to_ascii_uppercase() - b'A') + 1)?;
+        } else if ch.is_ascii_digit() && seen_col {
+            seen_row = true;
+            row = row.checked_mul(10)?.checked_add(u64::from(ch - b'0'))?;
+        } else {
+            return None;
+        }
+    }
+    if seen_col && seen_row && row > 0 && col > 0 { Some((row, col)) } else { None }
+}
+
+/// Parse an OOXML `<dimension ref="A1:C10"/>` range into `(height, width)`.
+fn parse_dimension_ref(xml_head: &str) -> Option<(u64, u64)> {
+    let tag_start = xml_head.find("<dimension")?;
+    let rest = &xml_head[tag_start..];
+    let tag_end = rest.find('>')?;
+    let tag = &rest[..tag_end];
+    let ref_pos = tag.find("ref=")?;
+    let after = &tag[ref_pos + 4..];
+    let quote = after.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' { return None; }
+    let inner = &after[1..];
+    let end = inner.find(quote as char)?;
+    let r = &inner[..end];
+    if let Some((a, b)) = r.split_once(':') {
+        let (r1, c1) = parse_a1_cell(a)?;
+        let (r2, c2) = parse_a1_cell(b)?;
+        Some((r2.saturating_sub(r1).saturating_add(1), c2.saturating_sub(c1).saturating_add(1)))
+    } else {
+        parse_a1_cell(r)?;
+        Some((1, 1))
+    }
+}
+
+fn check_sheet_dimensions(height: u64, width: u64, label: &str) -> Result<()> {
+    if height > (MAX_CONVERT_ROWS as u64) + 1
+        || width > MAX_SHEET_COLS as u64
+        || height.saturating_mul(width) > MAX_SHEET_CELLS
+    {
+        bail!(
+            "sheet `{label}` dimensions ({height}×{width}) exceed the in-memory conversion cap — \
+             export it to CSV, which imports as a stream rather than in memory"
+        );
+    }
+    Ok(())
+}
+
+/// Pre-flight ZIP-backed spreadsheets (`.xlsx`, `.xlsm`, `.ods`) before handing
+/// them to `calamine`: rejects zip bombs whose declared uncompressed entries
+/// exceed `max_uncompressed` and rejects OOXML worksheets declaring runaway
+/// `<dimension>` grids before calamine allocates cell storage.
+fn check_sheet_zip_limits(path: &Path, max_uncompressed: u64) -> Result<()> {
+    use std::io::Read;
+    let mut probe = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("could not open {}: {e}", path.display()))?;
+    let mut magic = [0u8; 4];
+    if probe.read(&mut magic).unwrap_or(0) < 4 || &magic != b"PK\x03\x04" {
+        return Ok(());
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("could not open {}: {e}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| anyhow::anyhow!("could not inspect spreadsheet archive {}: {e}", path.display()))?;
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)
+            .map_err(|e| anyhow::anyhow!("could not inspect spreadsheet entry #{i}: {e}"))?;
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > max_uncompressed {
+            bail!(
+                "{} expands past the {} MiB uncompressed spreadsheet limit — refusing potential zip bomb",
+                path.display(),
+                max_uncompressed / (1024 * 1024),
+            );
+        }
+        let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+        if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
+            let mut head = Vec::new();
+            let _ = (&mut entry).take(8192).read_to_end(&mut head);
+            if let Ok(xml_head) = std::str::from_utf8(&head) {
+                if let Some((h, w)) = parse_dimension_ref(xml_head) {
+                    check_sheet_dimensions(h, w, &name)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn convert_json(path: &Path, ndjson: bool) -> Result<Converted> {
+    check_file_size(path, MAX_INPUT_BYTES)?;
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("could not read {}: {e}", path.display()))?;
     let records = parse_json_records(&text, ndjson)?;
@@ -230,6 +356,9 @@ pub fn convert_json(path: &Path, ndjson: bool) -> Result<Converted> {
 pub fn convert_sheet(path: &Path, sheet: Option<&str>) -> Result<Converted> {
     use calamine::Reader;
 
+    check_file_size(path, MAX_INPUT_BYTES)?;
+    check_sheet_zip_limits(path, MAX_ZIP_UNCOMPRESSED_BYTES)?;
+
     let mut wb = calamine::open_workbook_auto(path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", path.display()))?;
     let sheets = wb.sheet_names().to_vec();
@@ -239,6 +368,8 @@ pub fn convert_sheet(path: &Path, sheet: Option<&str>) -> Result<Converted> {
     let want = sheet.map(str::to_string).unwrap_or_else(|| sheets[0].clone());
     let range = wb.worksheet_range(&want)
         .map_err(|e| anyhow::anyhow!("could not read sheet `{want}`: {e}"))?;
+    let (height, width) = range.get_size();
+    check_sheet_dimensions(height as u64, width as u64, &want)?;
 
     let mut iter = range.rows();
     let Some(header) = iter.next() else {
@@ -429,6 +560,67 @@ mod tests {
         assert!(csv.trim_end().ends_with("2,,"), "a missing key shifted the row: {csv}");
 
         let _ = std::fs::remove_file(&c.csv_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_csv_uses_unique_uuid_and_create_new_refuses_overwrite() {
+        let a = temp_csv_for(Path::new("people.json"));
+        let b = temp_csv_for(Path::new("people.json"));
+        assert_ne!(a, b, "each temp CSV must carry a fresh UUID");
+        write_csv(&a, &["id".into()], &[vec!["1".into()]]).unwrap();
+        // Calling write_csv a second time on the same path must fail (O_EXCL / CREATE_NEW).
+        assert!(write_csv(&a, &["id".into()], &[vec!["2".into()]]).is_err());
+        cleanup_temp_csv(&a);
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn size_and_zip_and_dimension_caps_reject_oversized_inputs() {
+        let dir = std::env::temp_dir().join(format!("txui-conv-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("big.json");
+        std::fs::write(&big, vec![b' '; 64]).unwrap();
+        assert!(check_file_size(&big, 32).is_err());
+        assert!(check_file_size(&big, 64).is_ok());
+
+        // Zip bomb cap: compressed payload small, uncompressed exceeds limit.
+        let zip_path = dir.join("bomb.xlsx");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            let payload = format!(
+                "<worksheet><dimension ref=\"A1:B10\"/><sheetData>{}</sheetData></worksheet>",
+                " ".repeat(4096)
+            );
+            std::io::Write::write_all(&mut writer, payload.as_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(check_sheet_zip_limits(&zip_path, 1024).is_err());
+        assert!(check_sheet_zip_limits(&zip_path, 64 * 1024).is_ok());
+
+        // Runaway OOXML <dimension> grid is rejected before calamine materializes cells.
+        let dim_path = dir.join("huge-dim.xlsx");
+        {
+            let file = std::fs::File::create(&dim_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut writer,
+                b"<worksheet><dimension ref=\"A1:XFD1048576\"/></worksheet>",
+            )
+            .unwrap();
+            writer.finish().unwrap();
+        }
+        let err = check_sheet_zip_limits(&dim_path, 64 * 1024).unwrap_err().to_string();
+        assert!(err.contains("dimensions"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,7 @@ use std::sync::Mutex;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::db::types::ConnectionConfig;
 use vaultfile::Contents;
@@ -251,7 +252,9 @@ pub fn get(dir: &Path, key: &str) -> Option<String> {
 pub fn set(dir: &Path, key: &str, secret: &str) -> std::io::Result<()> {
     if vaultfile::exists(dir) {
         with_open(dir, |c| {
-            c.secrets.insert(key.to_string(), secret.to_string());
+            if let Some(mut old) = c.secrets.insert(key.to_string(), secret.to_string()) {
+                old.zeroize();
+            }
         })
     } else {
         plain::set_secret(dir, key, secret)
@@ -261,7 +264,9 @@ pub fn set(dir: &Path, key: &str, secret: &str) -> std::io::Result<()> {
 pub fn delete(dir: &Path, key: &str) {
     if vaultfile::exists(dir) {
         let _ = with_open(dir, |c| {
-            c.secrets.remove(key);
+            if let Some(mut old) = c.secrets.remove(key) {
+                old.zeroize();
+            }
         });
     } else {
         plain::delete_secret(dir, key);
@@ -348,11 +353,11 @@ pub struct ImportSummary {
 /// files are data, not authority to execute code on this machine: credential
 /// commands, auto-connect and server-log paths never survive the boundary.
 pub fn import_file(dir: &Path, source: &Path, password: &str) -> Result<ImportSummary> {
-    let incoming = vaultfile::read(source, password)?;
+    let mut incoming = vaultfile::read(source, password)?;
     let mut summary = ImportSummary { connections: 0, secrets: 0, folders: 0, sanitized: 0 };
 
     with_open(dir, |c| {
-        for mut conn in incoming.connections {
+        for mut conn in std::mem::take(&mut incoming.connections) {
             if conn.sanitize_import() { summary.sanitized += 1; }
             let old = conn.id;
             conn.id = Uuid::new_v4();

@@ -105,10 +105,12 @@ fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Filenames a tool may resolve to — Windows needs the executable extension.
+/// Filenames a tool may resolve to — Windows needs the `.exe` extension.
+/// `.bat` is intentionally excluded to prevent `cmd.exe` batch metacharacter
+/// injection on Windows.
 fn candidate_names(tool: &str) -> Vec<String> {
     #[cfg(windows)]
-    { vec![format!("{tool}.exe"), format!("{tool}.bat"), tool.to_string()] }
+    { vec![format!("{tool}.exe"), tool.to_string()] }
     #[cfg(not(windows))]
     { vec![tool.to_string()] }
 }
@@ -340,13 +342,26 @@ fn allow_table(tool: &str) -> Vec<(&'static str, FlagKind)> {
 fn reject_table(tool: &str) -> &'static [(&'static str, &'static str)] {
     const PW: &str = "the password is passed via env (MYSQL_PWD / PGPASSWORD) — never on the command line";
     const REPOINT: &str = "it can re-point the tool away from this connection's server";
+    const INLINE_CMD: &str = "inline command execution is not allowed; pass a restore file instead";
     match tool {
-        "mysqldump" | "mariadb-dump" | "mysql" | "mariadb" | "mydumper" | "myloader" => &[
+        "mysql" | "mariadb" => &[
             ("p", PW), ("password", PW),
             ("S", REPOINT), ("socket", REPOINT),
             ("defaults-file", REPOINT), ("defaults-extra-file", REPOINT),
             ("defaults-group-suffix", REPOINT), ("login-path", REPOINT),
             ("print-defaults", REPOINT),
+            ("e", INLINE_CMD), ("execute", INLINE_CMD),
+        ][..],
+        "mysqldump" | "mariadb-dump" | "mydumper" | "myloader" => &[
+            ("p", PW), ("password", PW),
+            ("S", REPOINT), ("socket", REPOINT),
+            ("defaults-file", REPOINT), ("defaults-extra-file", REPOINT),
+            ("defaults-group-suffix", REPOINT), ("login-path", REPOINT),
+            ("print-defaults", REPOINT),
+        ][..],
+        "psql" => &[
+            ("W", PW), ("password", PW),
+            ("c", INLINE_CMD), ("command", INLINE_CMD),
         ][..],
         _ => &[
             ("W", PW), ("password", PW),
@@ -429,6 +444,13 @@ fn validate_argv(
                 return Err(format!(
                     "{tool}: --{name} looks like a conninfo string — the database must be a plain name on this connection's server"
                 ).into()),
+            (FlagKind::Value, Some(v))
+                if tool == "psql"
+                    && matches!(name, "v" | "set" | "variable")
+                    && (v.contains("\\!") || v.contains('`') || v.contains('\n') || v.contains('\r')) =>
+                return Err(format!(
+                    "{tool}: --{name} contains disallowed shell-escape or control characters"
+                ).into()),
             _ => {}
         }
     }
@@ -449,6 +471,49 @@ pub enum ToolEvent {
 
 fn get_password(config: &crate::db::types::ConnectionConfig, data_dir: &std::path::Path) -> Option<String> {
     crate::secretstore::get(data_dir, &config.keychain_key())
+}
+
+fn check_tool_engine(
+    engine: Engine,
+    tool: &str,
+) -> Result<(), crate::apperror::AppError> {
+    let expected = match tool {
+        "mysqldump" | "mariadb-dump" | "mydumper" | "mysql" | "mariadb" | "myloader" => Engine::Mysql,
+        "pg_dump" | "pg_restore" | "psql" => Engine::Postgres,
+        _ => return Err(format!("'{tool}' is not an allowed dump/restore tool").into()),
+    };
+    if engine != expected {
+        return Err(crate::apperror::AppError::bad_request(format!(
+            "tool '{tool}' cannot run against a {:?} connection (requires {:?})",
+            engine, expected
+        )));
+    }
+    Ok(())
+}
+
+/// Inherited environment variables that can silently redirect a CLI dump or
+/// restore tool away from the validated connection endpoint while carrying
+/// `MYSQL_PWD` or `PGPASSWORD`. Scrubbed via `Command::env_remove` before spawn.
+fn env_vars_to_scrub(engine: Engine, tool: &str) -> &'static [&'static str] {
+    match engine {
+        Engine::Postgres => &[
+            "PGHOST",
+            "PGHOSTADDR",
+            "PGPORT",
+            "PGSERVICE",
+            "PGSERVICEFILE",
+            "PGPASSFILE",
+        ],
+        Engine::Mysql => match tool {
+            "mysqldump" | "mysql" | "mariadb-dump" | "mariadb" | "mydumper" | "myloader" => &[
+                "MYSQL_HOST",
+                "MYSQL_TCP_PORT",
+                "MYSQL_UNIX_PORT",
+            ],
+            _ => &[],
+        },
+        _ => &[],
+    }
 }
 
 fn check_dump_tool_guards(
@@ -499,6 +564,7 @@ pub async fn run_dump_tool(
             "dump/restore is not supported for {:?} connections", config.engine
         ).into());
     }
+    check_tool_engine(config.engine, &tool)?;
     check_dump_tool_guards(&config, &tool)?;
     // Register the cancel handle BEFORE any slow work (tunnel open can take
     // seconds) — a cancel arriving during startup must not be a silent no-op,
@@ -598,6 +664,13 @@ async fn run_tool_inner(
                 std::fs::File::open(f).map_err(|e| format!("cannot open {f}: {e}"))?),
             None => std::process::Stdio::null(),
         });
+    // Scrub connection/service/passfile overrides from the inherited
+    // environment so PostgreSQL and MySQL-family tools can never silently
+    // redirect to another host, port, socket, service, or passfile while
+    // carrying `PGPASSWORD` / `MYSQL_PWD`.
+    for &var in env_vars_to_scrub(config.engine, tool) {
+        cmd.env_remove(var);
+    }
     // Password via env only — never argv.
     if let Some(pw) = get_password(config, data_dir) {
         match config.engine {
@@ -860,5 +933,57 @@ mod tests {
             check_dump_tool_guards(&prod, "mysql").unwrap_err().code,
             crate::apperror::ErrorCode::GuardRefused
         );
+    }
+
+    #[test]
+    fn tool_must_match_connection_engine() {
+        for tool in ["mysqldump", "mariadb-dump", "mydumper", "mysql", "mariadb", "myloader"] {
+            assert!(check_tool_engine(Engine::Mysql, tool).is_ok(), "{tool}");
+            assert!(check_tool_engine(Engine::Postgres, tool).is_err(), "{tool}");
+        }
+        for tool in ["pg_dump", "pg_restore", "psql"] {
+            assert!(check_tool_engine(Engine::Postgres, tool).is_ok(), "{tool}");
+            assert!(check_tool_engine(Engine::Mysql, tool).is_err(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn candidate_names_never_include_bat_files() {
+        for tool in ["mysqldump", "psql", "pg_dump"] {
+            let names = candidate_names(tool);
+            assert!(
+                names.iter().all(|n| !n.ends_with(".bat")),
+                "candidate_names({tool}) must not resolve .bat: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn psql_rejects_inline_command_and_shell_escape_variables() {
+        assert!(validate_argv("psql", &sv(&["-c", "\\! id"]), "h", 5432, "dba").is_err());
+        assert!(validate_argv("psql", &sv(&["--command=SELECT 1"]), "h", 5432, "dba").is_err());
+        assert!(validate_argv("psql", &sv(&["-v", "x=\\!id"]), "h", 5432, "dba").is_err());
+        assert!(validate_argv("psql", &sv(&["--set", "x=`id`"]), "h", 5432, "dba").is_err());
+        // pg_dump `-c` is `--clean` and stays allowed.
+        assert!(validate_argv("pg_dump", &sv(&["-c", "shop"]), "h", 5432, "dba").is_ok());
+        // mysql `-e` / `--execute` is rejected while mysqldump `-e` (`--extended-insert`) stays allowed.
+        assert!(validate_argv("mysql", &sv(&["-e", "SELECT 1"]), HOST, PORT, USER).is_err());
+        assert!(validate_argv("mysqldump", &sv(&["-e", "shop"]), HOST, PORT, USER).is_ok());
+    }
+
+    #[test]
+    fn scrubs_connection_override_env_vars_for_mysql_and_postgres_tools() {
+        for tool in ["mysqldump", "mysql", "mariadb-dump", "mariadb", "mydumper", "myloader"] {
+            let vars = env_vars_to_scrub(Engine::Mysql, tool);
+            assert!(vars.contains(&"MYSQL_HOST"), "{tool}: {vars:?}");
+            assert!(vars.contains(&"MYSQL_TCP_PORT"), "{tool}: {vars:?}");
+            assert!(vars.contains(&"MYSQL_UNIX_PORT"), "{tool}: {vars:?}");
+        }
+        for tool in ["pg_dump", "pg_restore", "psql"] {
+            let vars = env_vars_to_scrub(Engine::Postgres, tool);
+            assert!(vars.contains(&"PGHOST"), "{tool}: {vars:?}");
+            assert!(vars.contains(&"PGPORT"), "{tool}: {vars:?}");
+            assert!(vars.contains(&"PGPASSFILE"), "{tool}: {vars:?}");
+        }
     }
 }

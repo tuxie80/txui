@@ -377,11 +377,208 @@ fn spawn_batch_reader(
     });
 }
 
+/// Parse a bare (`orders` / `schema.orders`) or pre-quoted
+/// (`` `schema`.`orders` `` / `"schema"."orders"` / `[dbo].[orders]`)
+/// identifier and re-emit every part quoted for `quote`. Rejects empty names,
+/// control characters, SQL comment/statement delimiters (`;`, `--`, `/*`,
+/// `*/`), and any unquoted text trailing a quoted identifier.
+fn quote_import_ident(
+    quote: char,
+    raw: &str,
+    max_parts: usize,
+    label: &str,
+) -> Result<String, crate::apperror::AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(';')
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+    {
+        return Err(crate::apperror::AppError::bad_request(format!(
+            "invalid import {label} identifier"
+        )));
+    }
+    let parts: Vec<String> = if trimmed.starts_with(quote) {
+        let close = if quote == '[' { ']' } else { quote };
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut i = 0usize;
+        let mut parsed = Vec::new();
+        loop {
+            if chars.get(i) != Some(&quote) {
+                return Err(crate::apperror::AppError::bad_request(format!(
+                    "malformed quoted import {label} identifier"
+                )));
+            }
+            i += 1;
+            let mut name = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == close {
+                    if chars.get(i + 1) == Some(&close) {
+                        name.push(close);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                name.push(chars[i]);
+                i += 1;
+            }
+            if !closed || name.is_empty() {
+                return Err(crate::apperror::AppError::bad_request(format!(
+                    "unterminated or empty quoted import {label} identifier"
+                )));
+            }
+            parsed.push(name);
+            if i == chars.len() {
+                break;
+            }
+            if chars[i] == '.' {
+                i += 1;
+                if i == chars.len() {
+                    return Err(crate::apperror::AppError::bad_request(format!(
+                        "trailing dot in import {label} identifier"
+                    )));
+                }
+            } else {
+                return Err(crate::apperror::AppError::bad_request(format!(
+                    "unexpected trailing text in import {label} identifier"
+                )));
+            }
+        }
+        parsed
+    } else {
+        let split: Vec<&str> = trimmed.split('.').collect();
+        if split.iter().any(|p| p.is_empty()) {
+            return Err(crate::apperror::AppError::bad_request(format!(
+                "empty part in import {label} identifier"
+            )));
+        }
+        split.into_iter().map(str::to_string).collect()
+    };
+    if parts.is_empty() || parts.len() > max_parts {
+        return Err(crate::apperror::AppError::bad_request(format!(
+            "import {label} identifier has too many parts"
+        )));
+    }
+    let quote_part = |part: &str| match quote {
+        '[' => format!("[{}]", part.replace(']', "]]")),
+        q => format!("{q}{}{q}", part.replace(q, &format!("{q}{q}"))),
+    };
+    Ok(parts.iter().map(|p| quote_part(p)).collect::<Vec<_>>().join("."))
+}
+
+/// Ensure `create_sql` is strictly a single `CREATE [TEMPORARY|TEMP] TABLE`
+/// statement — never multiple statements or non-`CREATE TABLE` DDL/DML.
+fn validate_create_sql(
+    engine: Option<crate::db::types::Engine>,
+    sql: &str,
+) -> Result<(), crate::apperror::AppError> {
+    if sql.trim().is_empty() || sql.contains('\0') {
+        return Err(crate::apperror::AppError::bad_request(
+            "import create_sql is empty or contains NUL bytes",
+        ));
+    }
+    let statements = crate::sqlguard::split_statements_for(engine, sql);
+    if statements.len() != 1 {
+        return Err(crate::apperror::AppError::bad_request(
+            "import create_sql must contain exactly one CREATE TABLE statement",
+        ));
+    }
+    let bytes = statements[0].as_bytes();
+    let is_mysql = engine == Some(crate::db::types::Engine::Mysql);
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    while i < bytes.len() && words.len() < 3 {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if is_mysql && c == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            if matches!(bytes.get(i + 2), Some(b'!') | Some(b'+')) {
+                return Err(crate::apperror::AppError::bad_request(
+                    "executable comments are not allowed in import create_sql",
+                ));
+            }
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(crate::apperror::AppError::bad_request(
+                    "unterminated comment in import create_sql",
+                ));
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(statements[0][start..i].to_ascii_uppercase());
+            continue;
+        }
+        break;
+    }
+    let is_create_table = words.first().map(String::as_str) == Some("CREATE")
+        && (words.get(1).map(String::as_str) == Some("TABLE")
+            || (matches!(words.get(1).map(String::as_str), Some("TEMPORARY") | Some("TEMP"))
+                && words.get(2).map(String::as_str) == Some("TABLE")));
+    if !is_create_table {
+        return Err(crate::apperror::AppError::bad_request(
+            "import create_sql must be a single CREATE TABLE statement",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_import_spec(
+    spec: &mut CsvImportSpec,
+    engine: crate::db::types::Engine,
+) -> Result<(), crate::apperror::AppError> {
+    let quote = match engine {
+        crate::db::types::Engine::Mysql | crate::db::types::Engine::Clickhouse => '`',
+        crate::db::types::Engine::SqlServer => '[',
+        _ => '"',
+    };
+    spec.table = quote_import_ident(quote, &spec.table, 3, "table")?;
+    for col in spec.columns.iter_mut().flatten() {
+        *col = quote_import_ident(quote, col, 1, "column")?;
+    }
+    if let Some(ddl) = &spec.create_sql {
+        validate_create_sql(Some(engine), ddl)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn csv_import(
     session_id: Uuid,
     run_key: String,
-    spec: CsvImportSpec,
+    mut spec: CsvImportSpec,
     on_event: Channel<ImportEvent>,
     state: State<'_, AppState>,
 ) -> Result<ImportSummary, crate::apperror::AppError> {
@@ -427,12 +624,15 @@ pub async fn csv_import(
                     every row, or import into a ReplacingMergeTree table and OPTIMIZE FINAL.".into());
     }
 
-    let dialect = match session.as_ref() {
-        LiveSession::Mysql(_) => ImportDialect::Mysql,
-        LiveSession::SqlServer(_) => ImportDialect::SqlServer,
-        LiveSession::Clickhouse(_) => ImportDialect::ClickHouse,
-        _ => ImportDialect::Standard,
+    let (dialect, engine) = match session.as_ref() {
+        LiveSession::Mysql(_) => (ImportDialect::Mysql, crate::db::types::Engine::Mysql),
+        LiveSession::Postgres(_) => (ImportDialect::Standard, crate::db::types::Engine::Postgres),
+        LiveSession::Sqlite(_) => (ImportDialect::Standard, crate::db::types::Engine::Sqlite),
+        LiveSession::SqlServer(_) => (ImportDialect::SqlServer, crate::db::types::Engine::SqlServer),
+        LiveSession::Clickhouse(_) => (ImportDialect::ClickHouse, crate::db::types::Engine::Clickhouse),
+        _ => (ImportDialect::Standard, crate::db::types::Engine::Sqlite),
     };
+    validate_import_spec(&mut spec, engine)?;
 
     let started = std::time::Instant::now();
     let total_bytes = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
@@ -567,6 +767,16 @@ enum Exec<'a> {
 }
 
 impl Exec<'_> {
+    fn engine(&self) -> Option<crate::db::types::Engine> {
+        Some(match self {
+            Exec::Mysql(_) => crate::db::types::Engine::Mysql,
+            Exec::Postgres(_) => crate::db::types::Engine::Postgres,
+            Exec::Sqlite(_) => crate::db::types::Engine::Sqlite,
+            Exec::SqlServer(_) => crate::db::types::Engine::SqlServer,
+            Exec::Clickhouse(_) => crate::db::types::Engine::Clickhouse,
+        })
+    }
+
     /// ClickHouse has no interactive transactions: BEGIN/COMMIT are syntax
     /// errors there, and an error mid-import cannot roll back.
     fn transactional(&self) -> bool { !matches!(self, Exec::Clickhouse(_)) }
@@ -619,6 +829,7 @@ async fn run_import(
     cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(u64, bool), crate::apperror::AppError> {
     if let Some(ddl) = &spec.create_sql {
+        validate_create_sql(exec.engine(), ddl)?;
         exec.run(ddl).await?;
     }
     // ClickHouse runs unwrapped: no BEGIN/COMMIT exist to send, so an error
@@ -1160,5 +1371,56 @@ mod tests {
 
         assert!(looks_timestamp("2026-11-27 18:30:00"));
         assert!(looks_timestamp("2026-11-27T18:30:00Z"));
+    }
+
+    #[test]
+    fn import_spec_validation_quotes_valid_idents_and_rejects_injection() {
+        use crate::db::types::Engine;
+        let mut pg = CsvImportSpec {
+            path: String::new(), delimiter: ",".into(), has_header: true,
+            table: "\"public\".\"orders\"".into(),
+            columns: vec![Some("\"id\"".into()), None, Some("note".into())],
+            create_sql: Some("CREATE TABLE \"public\".\"orders\" (\"id\" BIGINT, \"note\" TEXT)".into()),
+            truncate: false, null_empty: true, upsert: false,
+        };
+        validate_import_spec(&mut pg, Engine::Postgres).unwrap();
+        assert_eq!(pg.table, "\"public\".\"orders\"");
+        assert_eq!(pg.columns[0].as_deref(), Some("\"id\""));
+        assert_eq!(pg.columns[2].as_deref(), Some("\"note\""));
+
+        let mut ms = CsvImportSpec {
+            path: String::new(), delimiter: ",".into(), has_header: true,
+            table: "[dbo].[zz_csv_live]".into(),
+            columns: vec![Some("[code]".into())],
+            create_sql: None, truncate: false, null_empty: true, upsert: false,
+        };
+        validate_import_spec(&mut ms, Engine::SqlServer).unwrap();
+        assert_eq!(ms.table, "[dbo].[zz_csv_live]");
+        assert_eq!(ms.columns[0].as_deref(), Some("[code]"));
+
+        // Injection via table name, column name, or create_sql is rejected.
+        for bad_table in [
+            "`orders`; DROP TABLE users",
+            "`orders` -- comment",
+            "`orders` /* comment */",
+            "`orders` VALUES (1)",
+            "orders\nDROP TABLE users",
+        ] {
+            assert!(quote_import_ident('`', bad_table, 3, "table").is_err(), "accepted {bad_table}");
+        }
+        assert!(quote_import_ident('"', "\"a\") VALUES (1) --", 1, "column").is_err());
+
+        assert!(validate_create_sql(Some(Engine::Mysql), "CREATE TABLE t (id INT)").is_ok());
+        assert!(validate_create_sql(Some(Engine::Postgres), "CREATE TEMPORARY TABLE t (id INT)").is_ok());
+        for bad_ddl in [
+            "DROP TABLE users",
+            "DELETE FROM users",
+            "CREATE DATABASE evil",
+            "CREATE TABLE t (id INT); DROP TABLE users",
+            "SELECT 1",
+            "",
+        ] {
+            assert!(validate_create_sql(Some(Engine::Mysql), bad_ddl).is_err(), "accepted {bad_ddl}");
+        }
     }
 }

@@ -1,0 +1,854 @@
+{
+  "version": 1,
+  "description": "Shared cross-tier conformance vectors for src/utils/sqlGuard.ts and src-tauri/src/sqlguard.rs.",
+  "vectors": [
+    {
+      "id": "mariadb-exec-comment-drop",
+      "engine": "mysql",
+      "sql": "/*M! DROP TABLE t */",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mariadb-exec-comment-versioned-delete",
+      "engine": "mysql",
+      "sql": "/*M!100001 DELETE FROM t */",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "mariadb-exec-comment-lowercase-truncate",
+      "engine": "mysql",
+      "sql": "/*m!100500 TRUNCATE TABLE t */",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mariadb-exec-comment-generic",
+      "engine": null,
+      "sql": "/*M!100001 DROP TABLE t */",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-plain-m-block-comment-safe",
+      "engine": "mysql",
+      "sql": "/*M DROP TABLE t */ SELECT 1",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-versioned-comment-delete",
+      "engine": "mysql",
+      "sql": "/*!50000 DELETE FROM t*/",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "mysql-versioned-comment-hint-safe",
+      "engine": "mysql",
+      "sql": "SELECT /*!40001 SQL_NO_CACHE */ * FROM t",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-dash-dash-no-space-drop",
+      "engine": "mysql",
+      "sql": "SELECT 1--1; DROP TABLE t",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-dash-dash-no-space-delete",
+      "engine": "mysql",
+      "sql": "SELECT 1--x; DELETE FROM t",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "mysql-dash-dash-space-comment-safe",
+      "engine": "mysql",
+      "sql": "SELECT 1 -- ; DROP TABLE t",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-dash-dash-tab-comment-safe",
+      "engine": "mysql",
+      "sql": "SELECT 1 --\t; DROP TABLE t",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-dash-dash-crlf-comment-safe",
+      "engine": "mysql",
+      "sql": "SELECT 1 --\r\nSELECT 2",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-dash-dash-eof-safe",
+      "engine": "mysql",
+      "sql": "SELECT 1 --",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-dash-dash-no-space-is-comment",
+      "engine": "postgres",
+      "sql": "SELECT 1--x; DROP TABLE t",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-dollar-quote-attached-ident-rejected",
+      "engine": "postgres",
+      "sql": "SELECT a$x$; DROP TABLE t; SELECT a$x$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-dollar-quote-digit-tag-rejected",
+      "engine": "postgres",
+      "sql": "SELECT $1$; DROP TABLE t; SELECT $1$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-dollar-quote-valid-empty-tag-safe",
+      "engine": "postgres",
+      "sql": "SELECT $$ ; DROP TABLE t; $$",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-dollar-quote-valid-alnum-tag-safe",
+      "engine": "postgres",
+      "sql": "SELECT $a1$ ; DROP TABLE t; $a1$",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-dollar-quote-hiding-where-unfiltered",
+      "engine": "postgres",
+      "sql": "UPDATE t SET x = $tag$ WHERE id = 1 $tag$",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "duckdb-dollar-quote-attached-ident-rejected",
+      "engine": "duckdb",
+      "sql": "SELECT a$x$; DROP TABLE t; SELECT a$x$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-dollar-quote-digit-tag-rejected",
+      "engine": "duckdb",
+      "sql": "SELECT $1$; DROP TABLE t; SELECT $1$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-dollar-not-dollar-quote",
+      "engine": "mysql",
+      "sql": "SELECT 1 $a$; DROP TABLE t; SELECT 1 $a$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-transaction-read-write",
+      "engine": "postgres",
+      "sql": "SET TRANSACTION READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-local-transaction-read-write",
+      "engine": "postgres",
+      "sql": "SET LOCAL TRANSACTION READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-session-transaction-read-write",
+      "engine": "postgres",
+      "sql": "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-session-characteristics-read-write",
+      "engine": "postgres",
+      "sql": "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-quoted-transaction-read-only",
+      "engine": "postgres",
+      "sql": "SET \"transaction_read_only\" = off",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-dotted-default-transaction-read-only",
+      "engine": "postgres",
+      "sql": "SET \"foo\".\"default_transaction_read_only\" = off",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-begin-read-write",
+      "engine": "postgres",
+      "sql": "BEGIN READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-begin-work-isolation-read-write",
+      "engine": "postgres",
+      "sql": "BEGIN WORK ISOLATION LEVEL REPEATABLE READ, READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-start-transaction-read-write",
+      "engine": "postgres",
+      "sql": "START TRANSACTION READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-start-transaction-isolation-read-write",
+      "engine": "postgres",
+      "sql": "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-config-bare",
+      "engine": "postgres",
+      "sql": "SELECT set_config('default_transaction_read_only', 'off', false)",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-config-schema-qualified",
+      "engine": "postgres",
+      "sql": "SELECT pg_catalog.set_config('transaction_read_only', 'off', true)",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-config-quoted-concat",
+      "engine": "postgres",
+      "sql": "SELECT \"set_config\"('transaction_' || 'read_only', 'off', false)",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-config-in-cte",
+      "engine": "postgres",
+      "sql": "WITH x AS (SELECT set_config('transaction_read_only', 'off', false)) SELECT * FROM x",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-begin-read-only-safe",
+      "engine": "postgres",
+      "sql": "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-start-transaction-read-only-safe",
+      "engine": "postgres",
+      "sql": "START TRANSACTION READ ONLY",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-transaction-read-only-safe",
+      "engine": "postgres",
+      "sql": "SET TRANSACTION READ ONLY",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-config-column-name-safe",
+      "engine": "postgres",
+      "sql": "SELECT set_config FROM pg_settings",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-set-config-string-literal-safe",
+      "engine": "postgres",
+      "sql": "SELECT 'set_config(1)'",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-create-table-trailing-drop",
+      "engine": "sqlserver",
+      "sql": "CREATE TABLE #t (a int) DROP TABLE prod_users",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-create-table-trailing-unfiltered-delete",
+      "engine": "sqlserver",
+      "sql": "CREATE TABLE #t (a int) DELETE FROM prod_users",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "tsql-create-table-trailing-unfiltered-update",
+      "engine": "sqlserver",
+      "sql": "CREATE TABLE #t (a int) UPDATE prod_users SET active = 0",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "tsql-create-proc-body-drop-exempt",
+      "engine": "sqlserver",
+      "sql": "CREATE PROC dbo.p AS BEGIN DROP TABLE #t END",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-create-function-exempt",
+      "engine": "sqlserver",
+      "sql": "CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN RETURN 1 END",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-create-trigger-body-drop-exempt",
+      "engine": "sqlserver",
+      "sql": "CREATE TRIGGER dbo.tr ON dbo.t AFTER INSERT AS BEGIN DROP TABLE #t END",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-create-or-alter-proc-dangerous-ddl",
+      "engine": "sqlserver",
+      "sql": "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN SELECT 1 END",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-create-or-alter-proc-body-delete-not-unfiltered",
+      "engine": "sqlserver",
+      "sql": "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN DELETE FROM #t END",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-if-drop-batch",
+      "engine": "sqlserver",
+      "sql": "IF 1 = 1 DROP TABLE dbo.orders",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-declare-unfiltered-delete-batch",
+      "engine": "sqlserver",
+      "sql": "DECLARE @x INT = 1\nDELETE FROM dbo.orders",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "tsql-declare-filtered-delete-batch",
+      "engine": "sqlserver",
+      "sql": "DECLARE @x INT = 1\nDELETE FROM dbo.orders WHERE id = @x",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-bracketed-keywords-read-safe",
+      "engine": "sqlserver",
+      "sql": "SELECT [update], [delete], [drop], [into] FROM [create]",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-hash-temp-table-filtered-delete",
+      "engine": "sqlserver",
+      "sql": "DELETE FROM #tmp WHERE id = 1",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-binlog-write",
+      "engine": "mysql",
+      "sql": "BINLOG 'base64payload'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-restore-write",
+      "engine": "clickhouse",
+      "sql": "RESTORE TABLE t FROM Disk('backups', 'b.zip')",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-backup-write",
+      "engine": "clickhouse",
+      "sql": "BACKUP TABLE t TO Disk('backups', 'b.zip')",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-undrop-write",
+      "engine": "clickhouse",
+      "sql": "UNDROP TABLE t",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-detach-dangerous-ddl",
+      "engine": "clickhouse",
+      "sql": "DETACH TABLE t",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-exchange-dangerous-ddl",
+      "engine": "clickhouse",
+      "sql": "EXCHANGE TABLES a AND b",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-system-shutdown-dangerous-ddl",
+      "engine": "clickhouse",
+      "sql": "SYSTEM SHUTDOWN",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-system-flush-logs-non-ddl",
+      "engine": "clickhouse",
+      "sql": "SYSTEM FLUSH LOGS",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-export-database-write",
+      "engine": "duckdb",
+      "sql": "EXPORT DATABASE '/tmp/out'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-checkpoint-write",
+      "engine": "duckdb",
+      "sql": "CHECKPOINT",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-force-checkpoint-write",
+      "engine": "duckdb",
+      "sql": "FORCE CHECKPOINT",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-copy-to-parquet-write",
+      "engine": "duckdb",
+      "sql": "COPY t TO '/tmp/out.parquet' (FORMAT PARQUET)",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-copy-select-to-csv-write",
+      "engine": "duckdb",
+      "sql": "COPY (SELECT 1) TO '/tmp/out.csv'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-copy-to-program-write",
+      "engine": "postgres",
+      "sql": "COPY t TO PROGRAM 'id > /tmp/pwn'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-copy-subquery-to-program-write",
+      "engine": "postgres",
+      "sql": "COPY (SELECT * FROM t) TO PROGRAM 'sh -c evil'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "generic-copy-to-program-write",
+      "engine": null,
+      "sql": "COPY t TO PROGRAM 'id'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-copy-to-stdout-safe",
+      "engine": "postgres",
+      "sql": "COPY (SELECT * FROM t) TO STDOUT",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-copy-from-stdin-write",
+      "engine": "postgres",
+      "sql": "COPY t (a, b) FROM STDIN",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-explain-analyze-unfiltered-delete",
+      "engine": "postgres",
+      "sql": "EXPLAIN ANALYZE DELETE FROM users",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "pg-explain-opts-analyze-unfiltered-update",
+      "engine": "postgres",
+      "sql": "EXPLAIN (ANALYZE, BUFFERS) UPDATE users SET a = 1",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "pg-explain-analyse-cte-unfiltered-delete",
+      "engine": "postgres",
+      "sql": "EXPLAIN ANALYSE WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "pg-explain-analyze-filtered-delete",
+      "engine": "postgres",
+      "sql": "EXPLAIN ANALYZE DELETE FROM users WHERE id = 1",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-explain-plan-only-delete-not-unfiltered",
+      "engine": "postgres",
+      "sql": "EXPLAIN DELETE FROM users",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-explain-analyze-select-safe",
+      "engine": "postgres",
+      "sql": "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-do-dollar-block-dangerous-ddl",
+      "engine": "postgres",
+      "sql": "DO $$ BEGIN DROP TABLE users; END $$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-do-tagged-block-dangerous-ddl",
+      "engine": "postgres",
+      "sql": "DO $body$ BEGIN DELETE FROM users; END $body$",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-do-sleep-not-dangerous-ddl",
+      "engine": "mysql",
+      "sql": "DO SLEEP(1)",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-nested-comment-drop",
+      "engine": "postgres",
+      "sql": "/* a /* b */ c */ DROP TABLE t",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "tsql-nested-comment-drop",
+      "engine": "sqlserver",
+      "sql": "/* a /* b */ c */ DROP TABLE t",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-nested-comment-select-safe",
+      "engine": "postgres",
+      "sql": "/* a /* b */ c */ SELECT 1",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-non-nested-comment-drop",
+      "engine": "mysql",
+      "sql": "/* /* */ DROP TABLE t -- */",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-backslash-not-escape-drop",
+      "engine": "postgres",
+      "sql": "'x\\'; DROP TABLE t; --'",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "sqlite-backslash-not-escape-drop",
+      "engine": "sqlite",
+      "sql": "'x\\'; DROP TABLE t; --'",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "duckdb-backslash-not-escape-drop",
+      "engine": "duckdb",
+      "sql": "'x\\'; DROP TABLE t; --'",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-backslash-escape-literal-safe",
+      "engine": "mysql",
+      "sql": "'x\\'; DROP TABLE t; --'",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "clickhouse-backslash-escape-literal-safe",
+      "engine": "clickhouse",
+      "sql": "'x\\'; DROP TABLE t; --'",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-e-string-escaped-quote-drop",
+      "engine": "postgres",
+      "sql": "SELECT E'\\''; SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; DROP TABLE t; --'",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-e-string-escaped-quote-safe",
+      "engine": "postgres",
+      "sql": "SELECT E'it\\'s; DROP TABLE t'",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-hash-xor-operator-drop",
+      "engine": "postgres",
+      "sql": "SELECT 1 # 2; DROP TABLE t",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "mysql-hash-line-comment-safe",
+      "engine": "mysql",
+      "sql": "SELECT 1 # ; DROP TABLE t",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-cte-unfiltered-delete-with-inner-where",
+      "engine": "postgres",
+      "sql": "WITH x AS (SELECT 1 WHERE true) DELETE FROM t",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "pg-cte-filtered-delete",
+      "engine": "postgres",
+      "sql": "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-cte-select-into-write",
+      "engine": "postgres",
+      "sql": "WITH c AS (SELECT 1 AS a) SELECT a INTO rogue_copy FROM c",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-vacuum-full-dangerous-ddl",
+      "engine": "postgres",
+      "sql": "VACUUM FULL orders",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "pg-reindex-concurrently-non-ddl",
+      "engine": "postgres",
+      "sql": "REINDEX INDEX CONCURRENTLY idx",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "sqlite-safe-select",
+      "engine": "sqlite",
+      "sql": "SELECT id, name FROM users WHERE active = 1 ORDER BY id LIMIT 10",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "sqlite-safe-filtered-update",
+      "engine": "sqlite",
+      "sql": "UPDATE users SET name = 'alice' WHERE id = 42",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "sqlite-unfiltered-delete",
+      "engine": "sqlite",
+      "sql": "DELETE FROM users",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": true
+    },
+    {
+      "id": "parquet-safe-select",
+      "engine": "parquet",
+      "sql": "SELECT * FROM 'events.parquet' WHERE event_type = 'click'",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "parquet-backslash-not-escape-drop",
+      "engine": "parquet",
+      "sql": "'x\\'; DROP TABLE t; --'",
+      "is_write": true,
+      "is_dangerous_ddl": true,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "generic-safe-select-with-string-keywords",
+      "engine": null,
+      "sql": "SELECT 'DROP TABLE t; DELETE FROM users' AS note FROM t",
+      "is_write": false,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    },
+    {
+      "id": "generic-safe-filtered-delete",
+      "engine": null,
+      "sql": "DELETE FROM orders WHERE created_at < '2020-01-01'",
+      "is_write": true,
+      "is_dangerous_ddl": false,
+      "is_unfiltered_write": false
+    }
+  ]
+}

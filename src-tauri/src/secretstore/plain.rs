@@ -19,12 +19,33 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::vaultfile::Contents;
 use crate::db::types::ConnectionConfig;
+
+/// Serializes read-modify-write operations on the plain-mode JSON files so
+/// concurrent `set_secret` / `delete_secret` / `write_*` calls never clobber
+/// each other's updates.
+static PLAIN_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn plain_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    PLAIN_IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn zeroize_map(m: &mut BTreeMap<String, String>) {
+    for v in m.values_mut() {
+        v.zeroize();
+    }
+    m.clear();
+}
 
 pub fn connections_path(dir: &Path) -> PathBuf { dir.join("connections.json") }
 pub fn folders_path(dir: &Path) -> PathBuf { dir.join("folders.json") }
@@ -39,6 +60,11 @@ pub fn any_exists(dir: &Path) -> bool {
 // ── connections / folders: plain JSON (not secret — hostnames/tags, by design) ─
 
 pub fn read_connections(dir: &Path) -> Vec<ConnectionConfig> {
+    let _guard = plain_io_lock();
+    read_connections_locked(dir)
+}
+
+fn read_connections_locked(dir: &Path) -> Vec<ConnectionConfig> {
     std::fs::read_to_string(connections_path(dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -46,6 +72,11 @@ pub fn read_connections(dir: &Path) -> Vec<ConnectionConfig> {
 }
 
 pub fn read_folders(dir: &Path) -> serde_json::Value {
+    let _guard = plain_io_lock();
+    read_folders_locked(dir)
+}
+
+fn read_folders_locked(dir: &Path) -> serde_json::Value {
     std::fs::read_to_string(folders_path(dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -53,6 +84,11 @@ pub fn read_folders(dir: &Path) -> serde_json::Value {
 }
 
 pub fn write_connections(dir: &Path, list: &[ConnectionConfig]) -> std::io::Result<()> {
+    let _guard = plain_io_lock();
+    write_connections_locked(dir, list)
+}
+
+fn write_connections_locked(dir: &Path, list: &[ConnectionConfig]) -> std::io::Result<()> {
     let mut sorted = list.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let text = serde_json::to_string_pretty(&sorted).map_err(std::io::Error::other)?;
@@ -60,6 +96,11 @@ pub fn write_connections(dir: &Path, list: &[ConnectionConfig]) -> std::io::Resu
 }
 
 pub fn write_folders(dir: &Path, folders: &serde_json::Value) -> std::io::Result<()> {
+    let _guard = plain_io_lock();
+    write_folders_locked(dir, folders)
+}
+
+fn write_folders_locked(dir: &Path, folders: &serde_json::Value) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(folders).map_err(std::io::Error::other)?;
     write_atomic(&folders_path(dir), &text)
 }
@@ -75,7 +116,7 @@ struct SecretsFile {
 
 /// A 32-byte key bound to this machine + user + profile dir. Not a password —
 /// obfuscation only. sha2 (a direct dep) keeps it dependency-free.
-fn machine_key(dir: &Path) -> [u8; 32] {
+fn machine_key(dir: &Path) -> Zeroizing<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let host = sysinfo::System::host_name().unwrap_or_default();
     let user = std::env::var("USER")
@@ -90,12 +131,17 @@ fn machine_key(dir: &Path) -> [u8; 32] {
     h.update(b"\x00");
     h.update(dir.to_string_lossy().as_bytes());
     let out = h.finalize();
-    let mut k = [0u8; 32];
+    let mut k = Zeroizing::new([0u8; 32]);
     k.copy_from_slice(&out[..32]);
     k
 }
 
 pub fn read_secrets(dir: &Path) -> BTreeMap<String, String> {
+    let _guard = plain_io_lock();
+    read_secrets_locked(dir)
+}
+
+fn read_secrets_locked(dir: &Path) -> BTreeMap<String, String> {
     let Ok(text) = std::fs::read_to_string(secrets_path(dir)) else {
         return BTreeMap::new();
     };
@@ -118,28 +164,35 @@ fn decrypt(dir: &Path, file: &SecretsFile) -> Result<BTreeMap<String, String>> {
     }
     let (nonce, ct) = raw.split_at(12);
     let key = machine_key(dir);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-    let pt = cipher
-        .decrypt(Nonce::from_slice(nonce), ct)
-        .map_err(|_| anyhow::anyhow!("secrets decrypt failed (different machine?)"))?;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(Nonce::from_slice(nonce), ct)
+            .map_err(|_| anyhow::anyhow!("secrets decrypt failed (different machine?)"))?,
+    );
     Ok(serde_json::from_slice(&pt)?)
 }
 
 pub fn write_secrets(dir: &Path, secrets: &BTreeMap<String, String>) -> std::io::Result<()> {
+    let _guard = plain_io_lock();
+    write_secrets_locked(dir, secrets)
+}
+
+fn write_secrets_locked(dir: &Path, secrets: &BTreeMap<String, String>) -> std::io::Result<()> {
     use aes_gcm::aead::{Aead, KeyInit};
     use aes_gcm::{Aes256Gcm, Key, Nonce};
     use base64::Engine as _;
     use rand::TryRngCore;
 
-    let pt = serde_json::to_vec(secrets).map_err(std::io::Error::other)?;
+    let pt = Zeroizing::new(serde_json::to_vec(secrets).map_err(std::io::Error::other)?);
     let key = machine_key(dir);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng
         .try_fill_bytes(&mut nonce)
         .map_err(std::io::Error::other)?;
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), pt.as_ref())
+        .encrypt(Nonce::from_slice(&nonce), pt.as_slice())
         .map_err(|_| std::io::Error::other("obfuscation failed"))?;
     let mut raw = nonce.to_vec();
     raw.extend_from_slice(&ct);
@@ -152,41 +205,55 @@ pub fn write_secrets(dir: &Path, secrets: &BTreeMap<String, String>) -> std::io:
 }
 
 pub fn get_secret(dir: &Path, key: &str) -> Option<String> {
-    read_secrets(dir).get(key).cloned()
+    let mut m = read_secrets(dir);
+    let val = m.remove(key);
+    zeroize_map(&mut m);
+    val
 }
 
 pub fn set_secret(dir: &Path, key: &str, val: &str) -> std::io::Result<()> {
-    let mut m = read_secrets(dir);
-    m.insert(key.to_string(), val.to_string());
-    write_secrets(dir, &m)
+    let _guard = plain_io_lock();
+    let mut m = read_secrets_locked(dir);
+    if let Some(mut old) = m.insert(key.to_string(), val.to_string()) {
+        old.zeroize();
+    }
+    let res = write_secrets_locked(dir, &m);
+    zeroize_map(&mut m);
+    res
 }
 
 pub fn delete_secret(dir: &Path, key: &str) {
-    let mut m = read_secrets(dir);
-    if m.remove(key).is_some() {
-        let _ = write_secrets(dir, &m);
+    let _guard = plain_io_lock();
+    let mut m = read_secrets_locked(dir);
+    if let Some(mut old) = m.remove(key) {
+        old.zeroize();
+        let _ = write_secrets_locked(dir, &m);
     }
+    zeroize_map(&mut m);
 }
 
 // ── whole-store read/write, for enable/disable migration ──────────────────────
 
 pub fn read_contents(dir: &Path) -> Contents {
+    let _guard = plain_io_lock();
     Contents {
-        connections: read_connections(dir),
-        folders: read_folders(dir),
-        secrets: read_secrets(dir),
+        connections: read_connections_locked(dir),
+        folders: read_folders_locked(dir),
+        secrets: read_secrets_locked(dir),
     }
 }
 
 pub fn write_contents(dir: &Path, c: &Contents) -> Result<()> {
-    write_connections(dir, &c.connections)?;
-    write_folders(dir, &c.folders)?;
-    write_secrets(dir, &c.secrets)?;
+    let _guard = plain_io_lock();
+    write_connections_locked(dir, &c.connections)?;
+    write_folders_locked(dir, &c.folders)?;
+    write_secrets_locked(dir, &c.secrets)?;
     Ok(())
 }
 
 /// Delete every plain-mode file (used after folding them into a new vault).
 pub fn remove_all(dir: &Path) {
+    let _guard = plain_io_lock();
     for p in [connections_path(dir), folders_path(dir), secrets_path(dir)] {
         let _ = std::fs::remove_file(p);
     }
@@ -199,25 +266,36 @@ fn write_atomic(target: &Path, text: &str) -> std::io::Result<()> {
     if let Some(d) = target.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = target.with_extension("json.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        restrict_to_owner(&f)?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("plain");
+    let tmp = target.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows the file lives under the per-user AppData ACL.
+            let _ = &opts;
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, target)
-}
-
-fn restrict_to_owner(f: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = f.metadata()?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     Ok(())
 }
@@ -252,6 +330,43 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(secrets_path(&dir), r#"{"v":1,"data":"not-base64!!!"}"#).unwrap();
         assert!(read_secrets(&dir).is_empty(), "garbage file must not crash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_set_secret_calls_do_not_lose_updates_or_leave_temp_files() {
+        let dir = std::env::temp_dir().join(format!("txui-plain-conc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    set_secret(&d, &format!("dbgui:k{i}"), &format!("val-{i}")).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for i in 0..8 {
+            assert_eq!(
+                get_secret(&dir, &format!("dbgui:k{i}")).as_deref(),
+                Some(format!("val-{i}").as_str()),
+                "lost concurrent write for k{i}",
+            );
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(secrets_path(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

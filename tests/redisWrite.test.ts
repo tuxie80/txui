@@ -17,6 +17,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   isRedisWrite, redisLineClass,
   REDIS_WRITE_COMMANDS, REDIS_ADMIN_COMMANDS, REDIS_CONTAINERS,
@@ -76,7 +77,7 @@ test('case and whitespace do not matter', () => {
 
 // ── TS↔Rust drift guard ─────────────────────────────────────────────────────
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function rustWords(constName: string): string[] {
   const src = readFileSync(join(ROOT, 'src-tauri/src/redisguard.rs'), 'utf8');

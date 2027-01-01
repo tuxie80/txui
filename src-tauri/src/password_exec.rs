@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::db::types::ConnectionConfig;
 
@@ -101,11 +101,32 @@ pub fn substitute_placeholders(command: &str, config: &ConnectionConfig, windows
         .replace("%DATABASE%", &quote_value(db, windows))
 }
 
-/// The cache key: the substituted command line. Editing the host, the user,
-/// or the command itself changes the key, so a stale password can never be
-/// reused for what is now a different target.
-fn cache_key(substituted: &str) -> String {
-    substituted.to_string()
+/// Reject control characters (`\r`, `\n`, `\0`) in placeholder values before
+/// shell interpolation or env-var injection — on Windows `cmd.exe` a newline
+/// splits the command even when caret-escaped, and `\0` is illegal in argv/env.
+fn validate_placeholder_values(config: &ConnectionConfig) -> Result<(), String> {
+    for (field, val) in [
+        ("host", config.host.as_deref()),
+        ("user", config.user.as_deref()),
+        ("database", config.database.as_deref()),
+    ] {
+        if let Some(v) = val {
+            if v.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                return Err(format!(
+                    "password command refused: connection {field} contains an invalid control character"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cache key: the substituted command line plus the target metadata passed
+/// via `TXUI_*` environment variables. Editing the host, port, user, database,
+/// or command changes the key even when the command reads `TXUI_*` env vars
+/// instead of `%HOST%` placeholders.
+fn cache_key(substituted: &str, host: &str, port: u16, user: &str, db: &str) -> String {
+    format!("{substituted}\0{host}\0{port}\0{user}\0{db}")
 }
 
 struct Cached {
@@ -197,34 +218,47 @@ pub async fn resolve(config: &ConnectionConfig) -> Result<Option<String>, String
         return Ok(None);
     }
 
+    validate_placeholder_values(config)?;
+    let host = config.host.as_deref().unwrap_or("localhost");
+    let port = config.port.unwrap_or_else(|| config.engine.default_port());
+    let user = config.user.as_deref().unwrap_or("");
+    let db = config.database.as_deref().unwrap_or("");
+
     let substituted = substitute_placeholders(command, config, cfg!(windows));
-    let key = cache_key(&substituted);
+    let key = cache_key(&substituted, host, port, user, db);
     let ttl = config.password_exec_ttl_secs.map(Duration::from_secs);
     let now = Instant::now();
     if let Some(hit) = cache().get(&key, ttl, now) {
         return Ok(Some(hit));
     }
 
-    let password = run(&substituted).await?;
+    let password = run(&substituted, host, port, user, db).await?;
     cache().put(key, password.clone(), now);
     Ok(Some(password))
 }
 
 /// Run the substituted command line in the platform shell and return its
 /// trimmed stdout. Never logs anything about the command or its output.
-async fn run(substituted: &str) -> Result<String, String> {
+async fn run(substituted: &str, host: &str, port: u16, user: &str, db: &str) -> Result<String, String> {
     let (shell, flag) = crate::commands::shell::user_shell();
-    let mut child = tokio::process::Command::new(&shell)
-        .arg(flag)
+    let mut cmd = tokio::process::Command::new(&shell);
+    cmd.arg(flag)
         .arg(substituted)
+        .env("TXUI_HOST", host)
+        .env("TXUI_PORT", port.to_string())
+        .env("TXUI_USER", user)
+        .env("TXUI_DATABASE", db)
         .stdin(std::process::Stdio::null()) // never interactive — a prompt would hang
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    crate::db::ssh::suppress_console_window(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("password command could not be started ({shell}): {e}"))?;
 
-    let mut out_buf = Vec::new();
+    let mut out_buf = Zeroizing::new(Vec::new());
+    let mut out_truncated = false;
     let mut err_buf = Vec::new();
     let status = {
         let mut stdout = child.stdout.take();
@@ -235,8 +269,9 @@ async fn run(substituted: &str) -> Result<String, String> {
             // (same lesson as run_os_command).
             let a = async {
                 if let Some(s) = stdout.as_mut() {
-                    if let Ok((buf, _)) = crate::commands::shell::read_bounded(s, MAX_STDOUT).await {
-                        out_buf = buf;
+                    if let Ok((buf, truncated)) = crate::commands::shell::read_bounded(s, MAX_STDOUT).await {
+                        *out_buf = buf;
+                        out_truncated = truncated;
                     }
                 }
             };
@@ -273,13 +308,13 @@ async fn run(substituted: &str) -> Result<String, String> {
             format!("password command failed (exit {code}): {snippet}")
         });
     }
-    if out_buf.len() > MAX_STDOUT {
+    if out_truncated || out_buf.len() > MAX_STDOUT {
         return Err(format!(
-            "password command printed {} bytes — a password is not that long; refusing it",
-            out_buf.len()
+            "password command printed more than {MAX_STDOUT} bytes — a password is not that long; refusing it"
         ));
     }
     let password = String::from_utf8_lossy(&out_buf).trim().to_string();
+    out_buf.zeroize();
     if password.is_empty() {
         return Err("password command printed no password (empty stdout)".into());
     }
@@ -435,5 +470,47 @@ mod tests {
         cache().put(key.clone(), "ephemeral".into(), now);
         clear_all();
         assert_eq!(cache().get(&key, None, now), None);
+    }
+
+    #[tokio::test]
+    async fn control_characters_in_placeholder_values_are_rejected() {
+        for bad in ["db\necho pwn", "db\recho pwn", "db\0evil"] {
+            let mut c = cfg();
+            c.password_exec = Some("echo %HOST%".into());
+            c.host = Some(bad.into());
+            assert!(resolve(&c).await.is_err(), "host {bad:?} must be rejected");
+
+            let mut c = cfg();
+            c.password_exec = Some("echo %USER%".into());
+            c.user = Some(bad.into());
+            assert!(resolve(&c).await.is_err(), "user {bad:?} must be rejected");
+
+            let mut c = cfg();
+            c.password_exec = Some("echo %DATABASE%".into());
+            c.database = Some(bad.into());
+            assert!(resolve(&c).await.is_err(), "database {bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn child_receives_txui_environment_variables() {
+        let mut c = cfg();
+        c.host = Some("env-host.internal".into());
+        c.port = Some(5439);
+        c.user = Some("env_user".into());
+        c.database = Some("env_db".into());
+        let cmd = if cfg!(windows) {
+            "echo %TXUI_HOST%:%TXUI_PORT%:%TXUI_USER%:%TXUI_DATABASE%"
+        } else {
+            "printf '%s:%s:%s:%s' \"$TXUI_HOST\" \"$TXUI_PORT\" \"$TXUI_USER\" \"$TXUI_DATABASE\""
+        };
+        c.password_exec = Some(cmd.into());
+        let pw = resolve(&c).await.unwrap();
+        assert_eq!(pw.as_deref(), Some("env-host.internal:5439:env_user:env_db"));
+
+        // Changing host changes the cache key even though the command string has no %HOST%.
+        c.host = Some("other-host.internal".into());
+        let pw2 = resolve(&c).await.unwrap();
+        assert_eq!(pw2.as_deref(), Some("other-host.internal:5439:env_user:env_db"));
     }
 }

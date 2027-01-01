@@ -23,7 +23,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::db::types::ConnectionConfig;
 
@@ -156,12 +156,12 @@ pub fn seal(payload: &Payload, passphrase: &str) -> Result<String> {
     };
     let key = derive(passphrase, &salt, KDF_MEM_KIB, KDF_PASSES, KDF_LANES)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
-    let mut plain = serde_json::to_vec(payload)?;
+    let plain = Zeroizing::new(serde_json::to_vec(payload)?);
     let aad = header_aad(FORMAT, &kdf, &salt);
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), AeadPayload { msg: &plain, aad: &aad })
+        .encrypt(Nonce::from_slice(&nonce), AeadPayload { msg: plain.as_slice(), aad: &aad })
         .map_err(|_| anyhow!("encryption failed"))?;
-    plain.zeroize();
+    drop(plain);
 
     Ok(serde_json::to_string_pretty(&Envelope {
         v: FORMAT,
@@ -206,12 +206,14 @@ pub fn open(text: &str, passphrase: &str) -> Result<Payload> {
     let key = derive(passphrase, &salt, mem, passes, lanes)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
     let aad = header_aad(e.v, &e.kdf, &salt);
-    let mut pt = cipher
-        .decrypt(Nonce::from_slice(&nonce), AeadPayload { msg: &ct, aad: &aad })
-        .map_err(|_| anyhow!("wrong passphrase"))?;
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(Nonce::from_slice(&nonce), AeadPayload { msg: &ct, aad: &aad })
+            .map_err(|_| anyhow!("wrong passphrase"))?,
+    );
     let payload: Payload = serde_json::from_slice(&pt)
         .map_err(|e| anyhow!("the export decrypted but its contents are not valid: {e}"))?;
-    pt.zeroize();
+    drop(pt);
     if payload.format != PAYLOAD_FORMAT {
         bail!("the export decrypted but is not a {PAYLOAD_FORMAT} payload");
     }

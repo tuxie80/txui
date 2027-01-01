@@ -13,6 +13,42 @@
 //! establishing the pool.
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Trusted Google OAuth token hosts. A malicious or tampered service-account
+/// JSON key must never trick TxUI into sending a signed RS256 JWT assertion to
+/// an attacker-controlled server or over plaintext HTTP.
+const TRUSTED_TOKEN_HOSTS: &[&str] = &[
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "accounts.google.com",
+];
+
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
+
+/// Validate that a token endpoint URI uses HTTPS on standard port 443, has no
+/// embedded credentials, and targets a trusted Google OAuth host.
+fn validate_token_uri(uri: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(uri)
+        .map_err(|_| anyhow::anyhow!("service-account token_uri is not a valid URL"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("service-account token_uri must use https://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("service-account token_uri must not contain embedded credentials");
+    }
+    if parsed.port().is_some_and(|p| p != 443) {
+        anyhow::bail!("service-account token_uri must use standard HTTPS port 443");
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !TRUSTED_TOKEN_HOSTS.contains(&host.as_str()) {
+        anyhow::bail!(
+            "service-account token_uri host {host:?} is not a trusted Google OAuth endpoint"
+        );
+    }
+    Ok(())
+}
 
 /// The fields we need from a service-account JSON key.
 #[derive(Deserialize)]
@@ -22,6 +58,12 @@ struct ServiceAccountKey {
     token_uri: String,
     #[serde(default)]
     project_id: String,
+}
+
+impl Drop for ServiceAccountKey {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
 }
 
 /// The fields we need from gcloud **application-default credentials** — the
@@ -34,6 +76,13 @@ struct AuthorizedUserKey {
     client_id: String,
     client_secret: String,
     refresh_token: String,
+}
+
+impl Drop for AuthorizedUserKey {
+    fn drop(&mut self) {
+        self.client_secret.zeroize();
+        self.refresh_token.zeroize();
+    }
 }
 
 /// A credential file is one of the two shapes; `type` tells them apart.
@@ -92,12 +141,15 @@ pub async fn mint_token(
     scope: &str,
     timeout: std::time::Duration,
 ) -> anyhow::Result<(String, String)> {
-    let raw = std::fs::read_to_string(key_path)
-        .map_err(|e| anyhow::anyhow!("credential file {key_path}: {e}"))?;
+    let raw = Zeroizing::new(
+        std::fs::read_to_string(key_path)
+            .map_err(|e| anyhow::anyhow!("credential file {key_path}: {e}"))?,
+    );
     let key: KeyFile = serde_json::from_str(&raw).map_err(|e| {
         anyhow::anyhow!("credential file {key_path} is neither a service-account key nor \
             gcloud application-default credentials: {e}")
     })?;
+    drop(raw);
 
     match key {
         KeyFile::ServiceAccount(key) => mint_service_account(&key, scope, timeout).await
@@ -114,6 +166,7 @@ async fn mint_service_account(
     scope: &str,
     timeout: std::time::Duration,
 ) -> anyhow::Result<String> {
+    validate_token_uri(&key.token_uri)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -128,8 +181,10 @@ async fn mint_service_account(
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     let enc = jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes())
         .map_err(|e| anyhow::anyhow!("service-account private key is not valid RSA PEM: {e}"))?;
-    let assertion = jsonwebtoken::encode(&header, &claims, &enc)
-        .map_err(|e| anyhow::anyhow!("signing the assertion failed: {e}"))?;
+    let assertion = Zeroizing::new(
+        jsonwebtoken::encode(&header, &claims, &enc)
+            .map_err(|e| anyhow::anyhow!("signing the assertion failed: {e}"))?,
+    );
 
     token_request(&key.token_uri, &[
         ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
@@ -150,13 +205,33 @@ async fn mint_authorized_user(
     ], timeout).await
 }
 
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, false))
+}
+
 /// POST a grant form to a token endpoint and unwrap the access token.
 async fn token_request(
     url: &str,
     form: &[(&str, &str)],
     timeout: std::time::Duration,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
+    validate_token_uri(url)?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let resp = client
         .post(url)
         .form(form)
@@ -166,12 +241,21 @@ async fn token_request(
 
     if !resp.status().is_success() {
         let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("token endpoint returned {code}: {body}");
+        let (raw_err, truncated) = read_bounded_body(resp, MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&raw_err);
+        let suffix = if truncated { "…" } else { "" };
+        anyhow::bail!("token endpoint returned {code}: {body}{suffix}");
     }
-    let tok: TokenResponse = resp
-        .json()
+    let (raw_body, truncated) = read_bounded_body(resp, MAX_TOKEN_BODY_BYTES)
         .await
+        .map_err(|e| anyhow::anyhow!("reading token response failed: {e}"))?;
+    let raw_body = Zeroizing::new(raw_body);
+    if truncated {
+        anyhow::bail!("token response exceeded size limit");
+    }
+    let tok: TokenResponse = serde_json::from_slice(&raw_body)
         .map_err(|e| anyhow::anyhow!("token response was not JSON: {e}"))?;
     Ok(tok.access_token)
 }
@@ -261,6 +345,60 @@ mod tests {
         assert!(err.contains("unknown variant"), "got: {err}");
     }
 
+    #[test]
+    fn token_uri_requires_https_and_trusted_google_oauth_host() {
+        for ok in [
+            "https://oauth2.googleapis.com/token",
+            "https://www.googleapis.com/oauth2/v4/token",
+            "https://accounts.google.com/o/oauth2/token",
+            "https://OAUTH2.GOOGLEAPIS.COM/token",
+        ] {
+            assert!(super::validate_token_uri(ok).is_ok(), "rejected valid uri: {ok}");
+        }
+        for bad in [
+            "http://oauth2.googleapis.com/token",
+            "https://evil.example.com/token",
+            "https://oauth2.googleapis.com.evil.com/token",
+            "https://user:pass@oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com:8443/token",
+            "file:///etc/passwd",
+            "not-a-url",
+        ] {
+            assert!(super::validate_token_uri(bad).is_err(), "accepted untrusted uri: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_body_reader_caps_oversized_error_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).await;
+            let body = "E".repeat(super::MAX_ERROR_BODY_BYTES + 2048);
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let (bytes, truncated) = super::read_bounded_body(resp, super::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(bytes.len(), super::MAX_ERROR_BODY_BYTES);
+    }
+
     // ── credential-file resolution, per platform ─────────────────────────────
     //
     // These simulate each desktop's environment instead of trusting the build
@@ -292,8 +430,11 @@ mod tests {
         ]));
         // Component comparison, not string: path separators render per host OS.
         let p = p.unwrap();
+        assert_eq!(
+            p.parent().and_then(|parent| parent.parent()),
+            Some(PathBuf::from(r"C:\Users\j\AppData\Roaming").as_path()),
+        );
         let comps: Vec<_> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        assert_eq!(comps[..comps.len() - 2].join("/"), r"C:\Users\j\AppData\Roaming");
         assert_eq!(comps[comps.len() - 2..], ["gcloud", "application_default_credentials.json"]);
     }
 

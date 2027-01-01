@@ -25,6 +25,9 @@ pub(crate) struct Dialect {
     /// `#` starts a line comment — MySQL-family only. On PostgreSQL `#` is an
     /// operator, on T-SQL the temp-table prefix (`DELETE FROM #tmp`).
     hash_comment: bool,
+    /// MySQL/MariaDB `--` line comments require whitespace, a control
+    /// character, or EOF right after `--`; `--1` is unary minus, not a comment.
+    mysql_dash_comment: bool,
     /// A backslash escapes inside '…'/"…" strings — MySQL-family and
     /// ClickHouse. On PostgreSQL (standard_conforming_strings), SQLite,
     /// DuckDB and T-SQL it is data, so `'x\'; DROP TABLE t; --'` is a
@@ -61,6 +64,9 @@ pub(crate) struct Dialect {
     /// `BEGIN`, `DECLARE`), so SQL Server batches are additionally scanned at
     /// token level rather than relying on `;` + `first_word` alone.
     tsql_batch: bool,
+    /// Semantic, not lexical: DuckDB runs in-process, so `COPY ... TO 'file'`
+    /// writes directly to the local filesystem and counts as a write.
+    duckdb_copy_to_writes: bool,
 }
 
 impl Dialect {
@@ -70,6 +76,7 @@ impl Dialect {
     fn legacy() -> Dialect {
         Dialect {
             hash_comment: true,
+            mysql_dash_comment: false,
             backslash_escape: true,
             e_strings: true,
             bracket_idents: false,
@@ -77,6 +84,7 @@ impl Dialect {
             dollar_strings: true,
             pg_set_readonly: false,
             tsql_batch: false,
+            duckdb_copy_to_writes: false,
         }
     }
 
@@ -84,6 +92,7 @@ impl Dialect {
     fn off() -> Dialect {
         Dialect {
             hash_comment: false,
+            mysql_dash_comment: false,
             backslash_escape: false,
             e_strings: false,
             bracket_idents: false,
@@ -91,17 +100,18 @@ impl Dialect {
             dollar_strings: false,
             pg_set_readonly: false,
             tsql_batch: false,
+            duckdb_copy_to_writes: false,
         }
     }
 
     fn for_engine(engine: Option<crate::db::types::Engine>) -> Dialect {
         use crate::db::types::Engine as E;
         match engine {
-            Some(E::Mysql) => Dialect { hash_comment: true, backslash_escape: true, ..Dialect::off() },
+            Some(E::Mysql) => Dialect { hash_comment: true, mysql_dash_comment: true, backslash_escape: true, ..Dialect::off() },
             Some(E::Postgres) => Dialect { e_strings: true, nested_comments: true, dollar_strings: true, pg_set_readonly: true, ..Dialect::off() },
             Some(E::SqlServer) => Dialect { bracket_idents: true, nested_comments: true, tsql_batch: true, ..Dialect::off() },
             Some(E::Clickhouse) => Dialect { backslash_escape: true, ..Dialect::off() },
-            Some(E::Duckdb) => Dialect { e_strings: true, dollar_strings: true, ..Dialect::off() },
+            Some(E::Duckdb) => Dialect { e_strings: true, dollar_strings: true, duckdb_copy_to_writes: true, ..Dialect::off() },
             // Sqlite/Parquet/Redis/MongoDb: everything off — reveal the text,
             // let the keyword scan see it.
             Some(_) => Dialect::off(),
@@ -137,7 +147,12 @@ pub(crate) fn blank_dialect(sql: &str, d: &Dialect) -> String {
     while i < n {
         let c = cs[i];
         // line comments
-        if c == '-' && i + 1 < n && cs[i + 1] == '-' {
+        if c == '-' && i + 1 < n && cs[i + 1] == '-'
+            && (!d.mysql_dash_comment
+                || i + 2 >= n
+                || cs[i + 2].is_whitespace()
+                || cs[i + 2].is_control())
+        {
             while i < n && cs[i] != '\n' { out.push(' '); i += 1; }
             continue;
         }
@@ -147,17 +162,25 @@ pub(crate) fn blank_dialect(sql: &str, d: &Dialect) -> String {
         }
         // block comment
         if c == '/' && i + 1 < n && cs[i + 1] == '*' {
-            // MySQL versioned comments (`/*!50000 … */`, `/*! … */`) are
+            // MySQL versioned comments (`/*!50000 … */`, `/*! … */`) and
+            // MariaDB executable comments (`/*M!100001 … */`, `/*M! … */`) are
             // EXECUTED by the server, so their body must stay visible to the
-            // keyword scan — otherwise `/*! DROP TABLE t */` blanks to nothing
-            // and sails past a read-only/prod border. Optimizer hints (`/*+`)
-            // are kept visible too, conservatively. Only the opener token and
-            // any version digits are blanked; the body flows through the
-            // normal scanner (strings inside it still get blanked) and the
-            // trailing `*/` stays as punctuation, which no word check matches.
+            // keyword scan — otherwise `/*! DROP TABLE t */` or
+            // `/*M! DROP TABLE t */` blanks to nothing and sails past a
+            // read-only/prod border. Optimizer hints (`/*+`) are kept visible
+            // too, conservatively. Only the opener token and any version
+            // digits are blanked; the body flows through the normal scanner
+            // (strings inside it still get blanked) and the trailing `*/`
+            // stays as punctuation, which no word check matches.
             if i + 2 < n && (cs[i + 2] == '!' || cs[i + 2] == '+') {
                 out.push(' '); out.push(' '); out.push(' ');
                 i += 3;
+                while i < n && cs[i].is_ascii_digit() { out.push(' '); i += 1; }
+                continue;
+            }
+            if i + 3 < n && matches!(cs[i + 2], 'M' | 'm') && cs[i + 3] == '!' {
+                out.push(' '); out.push(' '); out.push(' '); out.push(' ');
+                i += 4;
                 while i < n && cs[i].is_ascii_digit() { out.push(' '); i += 1; }
                 continue;
             }
@@ -252,11 +275,15 @@ pub(crate) fn blank_dialect(sql: &str, d: &Dialect) -> String {
     out
 }
 
-/// If `cs[start]` begins a dollar-quote tag (`$` [A-Za-z0-9_]* `$`), return the
-/// full tag including both `$` (e.g. `$$` or `$body$`).
+/// If `cs[start]` begins a dollar-quote tag (`$$` or `$` [A-Za-z_][A-Za-z0-9_]* `$`),
+/// return the full tag including both `$` (e.g. `$$` or `$body$`).
+/// Rejects `$` attached to a preceding identifier (`a$tag$`) and tags starting
+/// with an ASCII digit (`$1$`, which PostgreSQL lexes as positional param `$1`).
 fn dollar_tag(cs: &[char], start: usize) -> Option<Vec<char>> {
     if cs.get(start) != Some(&'$') { return None; }
+    if start > 0 && is_ident_before_estring(cs[start - 1]) { return None; }
     let mut j = start + 1;
+    if j < cs.len() && cs[j].is_ascii_digit() { return None; }
     while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') { j += 1; }
     if cs.get(j) == Some(&'$') { Some(cs[start..=j].to_vec()) } else { None }
 }
@@ -367,36 +394,53 @@ fn has_word(blanked: &str, word: &str) -> bool {
 
 fn is_word_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 
-/// Direction of a `COPY` statement: true when it loads data in.
+/// Direction of a `COPY` statement: true when it loads data in, invokes
+/// `TO PROGRAM` (server-side command execution), or writes local files on
+/// in-process DuckDB.
 ///
 /// The deciding FROM/TO keyword sits at paren depth 0 — a plain
 /// `has_word(.., "from")` would match the FROM inside
 /// `COPY (SELECT * FROM t) TO STDOUT` and wrongly block an export, so only
 /// top-level words count and the FIRST of from/to wins.
-fn copy_writes(blanked: &str) -> bool {
+fn copy_writes(blanked: &str, d: &Dialect) -> bool {
+    if d.duckdb_copy_to_writes {
+        return true;
+    }
     let after = blanked.trim_start();
     let after = &after[after.len().min(4)..]; // drop the leading "copy"
     let mut depth = 0i32;
     let mut word = String::new();
+    let mut saw_to = false;
 
-    for c in after.chars() {
+    for c in after.chars().chain(std::iter::once('\n')) {
         match c {
-            '(' => { depth += 1; word.clear(); continue; }
-            ')' => { depth -= 1; word.clear(); continue; }
+            '(' => {
+                if depth == 0 && !word.is_empty() {
+                    if saw_to { return word == "program"; }
+                    if word == "from" { return true; }
+                    if word == "to"   { saw_to = true; }
+                }
+                depth += 1;
+                word.clear();
+                continue;
+            }
+            ')' => { depth = (depth - 1).max(0); word.clear(); continue; }
             _ => {}
         }
         if c.is_ascii_alphanumeric() || c == '_' {
             word.push(c.to_ascii_lowercase());
             continue;
         }
-        if depth == 0 {
+        if depth == 0 && !word.is_empty() {
+            if saw_to {
+                return word == "program";
+            }
             if word == "from" { return true; }
-            if word == "to"   { return false; }
+            if word == "to"   { saw_to = true; }
         }
         word.clear();
     }
-    // Statement ended on a word (e.g. "... from stdin" already returned).
-    depth == 0 && word == "from"
+    false
 }
 
 /// Whole-word search at paren depth 0 on already-blanked text.
@@ -515,11 +559,34 @@ fn tsql_statement_is_write(blanked: &str) -> bool {
     false
 }
 
+/// True only for T-SQL routine/trigger definitions (`CREATE [OR ALTER]
+/// PROCEDURE|PROC|FUNCTION|TRIGGER`), whose bodies are stored rather than
+/// executed immediately. Plain `CREATE TABLE #t (...) DROP TABLE prod_users`
+/// is NOT a routine definition and must still be scanned for trailing DDL/DML.
+fn tsql_is_routine_create(blanked: &str, allow_or_alter: bool) -> bool {
+    let toks = tsql_tokens(blanked);
+    if toks.first().is_none_or(|t| t.after_dot || t.word != "create") {
+        return false;
+    }
+    let kind_idx = if allow_or_alter
+        && toks.get(1).is_some_and(|t| !t.after_dot && t.word == "or")
+        && toks.get(2).is_some_and(|t| !t.after_dot && t.word == "alter")
+    {
+        3
+    } else {
+        1
+    };
+    toks.get(kind_idx).is_some_and(|t| {
+        !t.after_dot
+            && matches!(t.word.as_str(), "procedure" | "proc" | "function" | "trigger")
+    })
+}
+
 fn tsql_statement_is_dangerous_ddl(blanked: &str) -> bool {
-    let kw = first_word(blanked);
     // Plain `CREATE PROCEDURE … BEGIN DROP TABLE #t; END` stays non-destructive
-    // at statement level; `CREATE OR ALTER …` overwrites an existing object.
-    if kw == "create" && word_after(blanked, kw.len()) != "or" {
+    // at statement level; `CREATE OR ALTER …` overwrites an existing object,
+    // and non-routine `CREATE TABLE … DROP TABLE …` must still be scanned.
+    if tsql_is_routine_create(blanked, false) {
         return false;
     }
     tsql_tokens(blanked).iter().any(|tok| {
@@ -533,7 +600,7 @@ fn tsql_statement_is_dangerous_ddl(blanked: &str) -> bool {
 }
 
 fn tsql_unfiltered_updel(s: &str) -> bool {
-    if first_word(s) == "create" {
+    if tsql_is_routine_create(s, true) {
         return false;
     }
     let mut pending: Vec<bool> = vec![false];
@@ -615,6 +682,15 @@ fn statement_is_write(blanked: &str, d: &Dialect) -> bool {
     let kw = first_word(blanked);
     if kw.is_empty() { return false; }
     if WRITE_KEYWORDS.contains(&kw.as_str()) { return true; }
+    // Engine-specific mutating/admin verbs kept outside WRITE_KEYWORDS until
+    // mirrored on the frontend: MySQL BINLOG, ClickHouse RESTORE/BACKUP/UNDROP,
+    // DuckDB EXPORT (EXPORT DATABASE) and CHECKPOINT / FORCE CHECKPOINT.
+    if matches!(kw.as_str(), "binlog" | "restore" | "backup" | "undrop" | "export" | "checkpoint") {
+        return true;
+    }
+    if kw == "force" && word_after(blanked, kw.len()) == "checkpoint" {
+        return true;
+    }
     if kw == "set" {
         // SET GLOBAL / SET PERSIST / SET PERSIST_ONLY mutate server state;
         // session/user variables do not.
@@ -641,10 +717,9 @@ fn statement_is_write(blanked: &str, d: &Dialect) -> bool {
     }
     if kw == "copy" {
         // PostgreSQL COPY goes both ways: `COPY t FROM …` bulk-loads rows,
-        // `COPY t TO …` is an export. Only the inbound direction writes, and
-        // treating them alike would have broken exporting from a read-only
-        // connection.
-        return copy_writes(blanked);
+        // `COPY t TO …` is an export unless `TO PROGRAM` (shell exec); on
+        // in-process DuckDB `COPY … TO` writes local files and is also a write.
+        return copy_writes(blanked, d);
     }
     if kw == "prepare" {
         // PREPARE w AS INSERT … — the payload decides. Without this the
@@ -716,12 +791,14 @@ pub fn is_write_for(engine: Option<crate::db::types::Engine>, sql: &str) -> bool
     let blanked = blank_dialect(sql, &d);
     if d.pg_set_readonly {
         // The read-only-backstop flips hide from blanked text (quoted GUC
-        // names, SET SESSION CHARACTERISTICS), so PostgreSQL SET statements
-        // are additionally judged on the RAW statement. Blanking preserves
-        // character count exactly, so raw and blanked split identically.
+        // names, SET SESSION CHARACTERISTICS / SET TRANSACTION / BEGIN /
+        // START TRANSACTION ... READ WRITE, and set_config(...)), so
+        // PostgreSQL statements are additionally judged on the RAW statement.
+        // Blanking preserves character count exactly, so raw and blanked split
+        // identically.
         return split_aligned(sql, &blanked).into_iter().any(|(raw, bl)| {
             statement_is_write(bl, &d)
-                || (first_word(bl) == "set" && pg_set_flips_readonly(raw))
+                || (!bl.trim().is_empty() && pg_set_flips_readonly(raw))
         });
     }
     blanked.split(';').any(|s| statement_is_write(s, &d))
@@ -765,7 +842,7 @@ fn split_aligned<'a>(raw: &'a str, blanked: &'a str) -> Vec<(&'a str, &'a str)> 
 /// (lowercased) — the quoted form is the whole point, since blanking erases
 /// it — while `'…'`/`$tag$` strings and comments collapse to `Other`.
 #[derive(PartialEq)]
-enum PgTok { Word(String), Quoted(String), Dot, Other }
+enum PgTok { Word(String), Quoted(String), Dot, LParen, Other }
 
 fn pg_set_tokens(raw: &str) -> Vec<PgTok> {
     let cs: Vec<char> = raw.chars().collect();
@@ -851,21 +928,24 @@ fn pg_set_tokens(raw: &str) -> Vec<PgTok> {
             continue;
         }
         if c == '.' { out.push(PgTok::Dot); }
+        else if c == '(' { out.push(PgTok::LParen); }
         i += 1;
     }
     out
 }
 
 /// PostgreSQL-only: does this RAW (single) statement flip the driver-level
-/// read-only backstop the pool sets at connect? Catches every spelling of
-///   SET [SESSION|LOCAL] {default_transaction_read_only|transaction_read_only}
-/// — bare, `"quoted"` (GUC names compare case-insensitively even quoted), or
-/// as the last component of a `dotted.name` — plus
-///   SET SESSION CHARACTERISTICS AS TRANSACTION … READ WRITE
-/// which never names the GUC at all. Blocking a custom `x.transaction_read_only`
-/// placeholder with it is the safe direction (a false positive blocks a SET,
-/// a false negative undoes the read-only backstop). The value is never
-/// inspected: even `= on` is refused, matching the historical posture.
+/// read-only backstop the pool sets at connect? Catches every spelling of:
+/// - `SET [SESSION|LOCAL] {default_transaction_read_only|transaction_read_only}`
+///   (bare, `"quoted"`, or dotted)
+/// - `SET SESSION CHARACTERISTICS AS TRANSACTION … READ WRITE`
+/// - `SET [SESSION|LOCAL] TRANSACTION … READ WRITE`
+/// - `BEGIN [WORK|TRANSACTION] … READ WRITE`
+/// - `START TRANSACTION … READ WRITE`
+/// - `set_config(…)` (including `"set_config"(…)` / `pg_catalog.set_config(…)`)
+///
+/// The value is never inspected: even `= on` is refused, matching the
+/// historical posture.
 fn pg_set_flips_readonly(raw: &str) -> bool {
     let toks = pg_set_tokens(raw);
     let word = |i: usize| -> Option<&str> {
@@ -874,6 +954,24 @@ fn pg_set_flips_readonly(raw: &str) -> bool {
     let component = |i: usize| -> Option<&str> {
         match toks.get(i) { Some(PgTok::Word(w)) | Some(PgTok::Quoted(w)) => Some(w), _ => None }
     };
+    let has_read_write = |slice: &[PgTok]| -> bool {
+        slice.windows(2).any(|w| matches!(w,
+            [PgTok::Word(a), PgTok::Word(b)] if a == "read" && b == "write"))
+    };
+    // `set_config(...)` can flip any GUC (including dynamically computed names
+    // like `'transaction_' || 'read_only'`), so any call to it is blocked on a
+    // read-only PostgreSQL session.
+    if toks.windows(2).any(|w| matches!(w,
+        [PgTok::Word(name) | PgTok::Quoted(name), PgTok::LParen] if name == "set_config"))
+    {
+        return true;
+    }
+    if word(0) == Some("begin") {
+        return has_read_write(&toks[1..]);
+    }
+    if word(0) == Some("start") && word(1) == Some("transaction") {
+        return has_read_write(&toks[2..]);
+    }
     if word(0) != Some("set") { return false; }
     let mut i = 1;
     if matches!(word(i), Some("session") | Some("local")) {
@@ -881,10 +979,13 @@ fn pg_set_flips_readonly(raw: &str) -> bool {
             // SET SESSION CHARACTERISTICS AS TRANSACTION <mode>[, …] — only
             // the READ WRITE mode undoes the backstop; READ ONLY and the
             // ISOLATION LEVEL / DEFERRABLE modes stay allowed.
-            return toks[i + 2..].windows(2).any(|w| matches!(w,
-                [PgTok::Word(a), PgTok::Word(b)] if a == "read" && b == "write"));
+            return has_read_write(&toks[i + 2..]);
         }
         i += 1;
+    }
+    if word(i) == Some("transaction") {
+        // SET [LOCAL|SESSION] TRANSACTION <mode>[, …] — block READ WRITE.
+        return has_read_write(&toks[i + 1..]);
     }
     // configuration_parameter := component (. component)*
     let mut last = match component(i) { Some(c) => c, None => return false };
@@ -950,6 +1051,9 @@ pub fn is_dangerous_ddl_for(engine: Option<crate::db::types::Engine>, sql: &str)
             "reindex" => !has_word(s, "concurrently"),
             // REFRESH MATERIALIZED VIEW blocks readers unless CONCURRENTLY.
             "refresh" => !has_word(s, "concurrently"),
+            // PostgreSQL anonymous DO blocks execute an opaque body (blanked
+            // as a string literal) that can run arbitrary DROP/TRUNCATE/DELETE.
+            "do" if d.pg_set_readonly => true,
             _ => false,
         }
     })
@@ -974,6 +1078,24 @@ pub fn is_unfiltered_write_for(engine: Option<crate::db::types::Engine>, sql: &s
     }
 }
 
+/// If `blanked` is an `EXPLAIN` with `ANALYZE`/`ANALYSE` (which actually
+/// executes the inner statement), return that inner statement.
+fn explain_analyze_inner(blanked: &str) -> Option<String> {
+    let trimmed = blanked.trim_start();
+    let kw = first_word(trimmed);
+    if kw != "explain" {
+        return None;
+    }
+    let rest = strip_explain(trimmed);
+    let opts_len = trimmed.len().saturating_sub(rest.len());
+    let opts = &trimmed[kw.len()..opts_len];
+    if has_word(opts, "analyze") || has_word(opts, "analyse") {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// One blanked statement: does it contain an UPDATE/DELETE with no WHERE at
 /// the *same paren depth*? A `where` inside a subquery or CTE body must not
 /// excuse a WHERE-less outer write (`WITH x AS (SELECT 1 WHERE true)
@@ -982,6 +1104,9 @@ pub fn is_unfiltered_write_for(engine: Option<crate::db::types::Engine>, sql: &s
 /// depth-scoped scanning, consistent with `copy_writes` — this is a guard,
 /// not a parser.
 fn unfiltered_updel(s: &str) -> bool {
+    if let Some(inner) = explain_analyze_inner(s) {
+        return unfiltered_updel(&inner);
+    }
     let kw = first_word(s);
     if kw != "update" && kw != "delete" && kw != "with" { return false; }
     // pending[d] = an UPDATE/DELETE verb seen at paren depth d, no WHERE yet
@@ -1691,6 +1816,160 @@ mod dialect_tests {
             assert!(!is_dangerous_ddl_for(Some(SqlServer), read_sql), "false DDL on T-SQL read: {read_sql}");
             assert!(!is_unfiltered_write_for(Some(SqlServer), read_sql), "false unfiltered on T-SQL read: {read_sql}");
         }
+    }
+
+    #[test]
+    fn mariadb_executable_comments_cannot_smuggle_writes() {
+        use super::is_dangerous_ddl_for;
+
+        for sql in [
+            "/*M! DROP TABLE t */",
+            "/*M!100001 DELETE FROM t */",
+            "/*m!100500 TRUNCATE TABLE t */",
+        ] {
+            assert!(is_write_for(Some(Mysql), sql), "MariaDB exec comment missed write: {sql}");
+            assert!(is_write(sql), "legacy scanner missed MariaDB exec comment: {sql}");
+        }
+        assert!(is_dangerous_ddl_for(Some(Mysql), "/*M!100001 DROP TABLE t */"));
+        assert!(is_unfiltered_write_for(Some(Mysql), "/*M!100001 DELETE FROM t */"));
+        // Normal block comment starting with M (without !) stays a comment.
+        assert!(!is_write_for(Some(Mysql), "/*M DROP TABLE t */ SELECT 1"));
+    }
+
+    #[test]
+    fn mysql_dash_dash_comment_requires_whitespace_control_or_eof() {
+        // Without whitespace/control after `--`, MySQL parses `--1` as unary minus,
+        // NOT a comment — so the following statement is live SQL.
+        assert!(is_write_for(Some(Mysql), "SELECT 1--1; DROP TABLE t"));
+        assert!(is_write_for(Some(Mysql), "SELECT 1--x; DELETE FROM t"));
+        // With whitespace, tab, CR, or EOF after `--`, it IS a real comment.
+        assert!(!is_write_for(Some(Mysql), "SELECT 1 -- ; DROP TABLE t"));
+        assert!(!is_write_for(Some(Mysql), "SELECT 1 --\t; DROP TABLE t"));
+        assert!(!is_write_for(Some(Mysql), "SELECT 1 --\r\nSELECT 2"));
+        assert!(!is_write_for(Some(Mysql), "SELECT 1 --"));
+        // Non-MySQL engines still treat `--x` as a line comment.
+        assert!(!is_write_for(Some(Postgres), "SELECT 1--x; DROP TABLE t"));
+    }
+
+    #[test]
+    fn dollar_quote_rejects_attached_identifiers_and_digit_tags() {
+        // `a$x$` is an identifier on PG, not a dollar-quote opener — the DROP between
+        // two of them is live SQL.
+        assert!(is_write_for(Some(Postgres), "SELECT a$x$; DROP TABLE t; SELECT a$x$"));
+        // `$1` is a positional parameter, not a dollar-quote tag `$1$`.
+        assert!(is_write_for(Some(Postgres), "SELECT $1$; DROP TABLE t; SELECT $1$"));
+        // Valid dollar quotes (`$$`, `$body$`, `$a1$`) still blank string content.
+        assert!(!is_write_for(Some(Postgres), "SELECT $$ ; DROP TABLE t; $$"));
+        assert!(!is_write_for(Some(Postgres), "SELECT $a1$ ; DROP TABLE t; $a1$"));
+        assert!(is_unfiltered_write_for(Some(Postgres), "UPDATE t SET x = $tag$ WHERE id = 1 $tag$"));
+    }
+
+    #[test]
+    fn pg_readonly_flips_block_tx_modes_and_set_config() {
+        for sql in [
+            "SET TRANSACTION READ WRITE",
+            "SET LOCAL TRANSACTION READ WRITE",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+            "BEGIN READ WRITE",
+            "BEGIN TRANSACTION READ WRITE",
+            "BEGIN WORK ISOLATION LEVEL REPEATABLE READ, READ WRITE",
+            "START TRANSACTION READ WRITE",
+            "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
+            "SELECT pg_catalog.set_config('transaction_read_only', 'off', true)",
+            r#"SELECT "set_config"('transaction_' || 'read_only', 'off', false)"#,
+            "WITH x AS (SELECT set_config('transaction_read_only', 'off', false)) SELECT * FROM x",
+        ] {
+            assert!(is_write_for(Some(Postgres), sql), "PG read-only flip missed: {sql}");
+        }
+        // Legitimate read-only transaction modes and column names stay reads.
+        for sql in [
+            "BEGIN",
+            "BEGIN TRANSACTION",
+            "BEGIN READ ONLY",
+            "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+            "START TRANSACTION",
+            "START TRANSACTION READ ONLY",
+            "SET TRANSACTION READ ONLY",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SELECT set_config FROM pg_settings",
+            "SELECT 'set_config(1)'",
+        ] {
+            assert!(!is_write_for(Some(Postgres), sql), "false positive on PG read: {sql}");
+        }
+    }
+
+    #[test]
+    fn tsql_create_table_cannot_hide_trailing_drop_or_unfiltered_dml() {
+        use super::is_dangerous_ddl_for;
+
+        assert!(is_dangerous_ddl_for(
+            Some(SqlServer),
+            "CREATE TABLE #t (a int) DROP TABLE prod_users",
+        ));
+        assert!(is_unfiltered_write_for(
+            Some(SqlServer),
+            "CREATE TABLE #t (a int) DELETE FROM prod_users",
+        ));
+        assert!(is_unfiltered_write_for(
+            Some(SqlServer),
+            "CREATE TABLE #t (a int) UPDATE prod_users SET active = 0",
+        ));
+        // Routine/trigger definitions keep their exemption for non-OR-ALTER DDL and unfiltered body DML.
+        assert!(!is_dangerous_ddl_for(
+            Some(SqlServer),
+            "CREATE PROC dbo.p AS BEGIN DROP TABLE #t END",
+        ));
+        assert!(!is_dangerous_ddl_for(
+            Some(SqlServer),
+            "CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN RETURN 1 END",
+        ));
+        assert!(!is_dangerous_ddl_for(
+            Some(SqlServer),
+            "CREATE TRIGGER dbo.tr ON dbo.t AFTER INSERT AS BEGIN DROP TABLE #t END",
+        ));
+        assert!(!is_unfiltered_write_for(
+            Some(SqlServer),
+            "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN DELETE FROM #t END",
+        ));
+        // CREATE OR ALTER remains dangerous DDL on prod.
+        assert!(is_dangerous_ddl_for(
+            Some(SqlServer),
+            "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN SELECT 1 END",
+        ));
+    }
+
+    #[test]
+    fn engine_mutating_verbs_copy_program_explain_analyze_and_pg_do_prod() {
+        use super::is_dangerous_ddl_for;
+
+        // MySQL BINLOG
+        assert!(is_write_for(Some(Mysql), "BINLOG 'base64payload'"));
+        // ClickHouse RESTORE / BACKUP / UNDROP
+        assert!(is_write_for(Some(Clickhouse), "RESTORE TABLE t FROM Disk('backups', 'b.zip')"));
+        assert!(is_write_for(Some(Clickhouse), "BACKUP TABLE t TO Disk('backups', 'b.zip')"));
+        assert!(is_write_for(Some(Clickhouse), "UNDROP TABLE t"));
+        // DuckDB EXPORT / CHECKPOINT / FORCE CHECKPOINT / COPY ... TO
+        assert!(is_write_for(Some(Duckdb), "EXPORT DATABASE '/tmp/out'"));
+        assert!(is_write_for(Some(Duckdb), "CHECKPOINT"));
+        assert!(is_write_for(Some(Duckdb), "FORCE CHECKPOINT"));
+        assert!(is_write_for(Some(Duckdb), "COPY t TO '/tmp/out.parquet' (FORMAT PARQUET)"));
+        assert!(is_write_for(Some(Duckdb), "COPY (SELECT 1) TO '/tmp/out.csv'"));
+        // COPY ... TO PROGRAM is blocked across engines, while COPY ... TO STDOUT stays allowed on PG
+        assert!(is_write_for(Some(Postgres), "COPY t TO PROGRAM 'id > /tmp/pwn'"));
+        assert!(is_write_for(Some(Postgres), "COPY (SELECT * FROM t) TO PROGRAM 'sh -c evil'"));
+        assert!(is_write("COPY t TO PROGRAM 'id'"));
+        assert!(!is_write_for(Some(Postgres), "COPY t TO STDOUT"));
+        // EXPLAIN ANALYZE of unfiltered DELETE / UPDATE is caught as unfiltered write
+        assert!(is_unfiltered_write_for(Some(Postgres), "EXPLAIN ANALYZE DELETE FROM users"));
+        assert!(is_unfiltered_write_for(Some(Postgres), "EXPLAIN (ANALYZE, BUFFERS) UPDATE users SET a = 1"));
+        assert!(is_unfiltered_write_for(Some(Postgres), "EXPLAIN ANALYSE WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"));
+        assert!(!is_unfiltered_write_for(Some(Postgres), "EXPLAIN ANALYZE DELETE FROM users WHERE id = 1"));
+        assert!(!is_unfiltered_write_for(Some(Postgres), "EXPLAIN DELETE FROM users"));
+        // PostgreSQL DO $$ ... $$ is blocked on prod as dangerous DDL
+        assert!(is_dangerous_ddl_for(Some(Postgres), "DO $$ BEGIN DROP TABLE users; END $$"));
+        assert!(is_dangerous_ddl_for(Some(Postgres), "DO $body$ BEGIN DELETE FROM users; END $body$"));
+        assert!(!is_dangerous_ddl_for(Some(Mysql), "DO SLEEP(1)"));
     }
 }
 

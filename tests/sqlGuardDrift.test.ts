@@ -20,9 +20,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WRITE_KEYWORDS, DANGEROUS_DDL_KEYWORDS } from '../src/utils/sqlGuard.ts';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function rustKeywords(constName: string): string[] {
   const src = readFileSync(join(ROOT, 'src-tauri/src/sqlguard.rs'), 'utf8');

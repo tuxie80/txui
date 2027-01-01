@@ -100,7 +100,58 @@ fn validate_jump(jump: &str) -> Result<()> {
     if !jump.chars().all(|c| c.is_ascii_alphanumeric() || "@._:-[]%,".contains(c)) {
         anyhow::bail!("SSH jump host contains invalid characters: {jump:?}");
     }
+    for hop in jump.split(',') {
+        if hop.is_empty() {
+            anyhow::bail!("SSH jump host contains an empty hop: {jump:?}");
+        }
+        if hop.starts_with('-') || hop.starts_with("[-") {
+            anyhow::bail!("SSH jump hop must not start with '-': {hop:?}");
+        }
+        if let Some((_, host_part)) = hop.split_once('@') {
+            let host_inner = host_part.strip_prefix('[').unwrap_or(host_part);
+            if host_inner.is_empty() || host_inner.starts_with('-') {
+                anyhow::bail!("SSH jump hop host must not be empty or start with '-': {hop:?}");
+            }
+        }
+    }
     Ok(())
+}
+
+fn validate_host(what: &str, host: &str) -> Result<()> {
+    if host.is_empty() {
+        anyhow::bail!("{what} is empty");
+    }
+    if host.starts_with('[') != host.ends_with(']') {
+        anyhow::bail!("{what} has unbalanced brackets: {host:?}");
+    }
+    let inner = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if inner.is_empty() {
+        anyhow::bail!("{what} is empty");
+    }
+    if inner.starts_with('-') {
+        anyhow::bail!("{what} must not start with '-': {host:?}");
+    }
+    if !inner.chars().all(|c| c.is_ascii_alphanumeric() || "._:%-".contains(c)) {
+        anyhow::bail!("{what} contains invalid characters: {host:?}");
+    }
+    Ok(())
+}
+
+/// Format `-L` with an explicit `127.0.0.1:` loopback bind prefix, validating
+/// `db_host` and bracketing IPv6 literals so OpenSSH parses the colon-separated
+/// fields unambiguously and never honors `GatewayPorts=yes`.
+fn format_forward_spec(local_port: u16, db_host: &str, db_port: u16) -> Result<String> {
+    validate_host("DB host", db_host)?;
+    let inner = db_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(db_host);
+    let target_host = if inner.contains(':') {
+        format!("[{inner}]")
+    } else {
+        inner.to_string()
+    };
+    Ok(format!("127.0.0.1:{local_port}:{target_host}:{db_port}"))
 }
 
 /// The `user@host` target becomes ONE argv element and never goes through a
@@ -110,17 +161,16 @@ fn validate_jump(jump: &str) -> Result<()> {
 /// host carries (host extras cover IPv6 literals and zone ids); the `--`
 /// separator before the target at the spawn site is the second layer.
 fn validate_endpoint(user: &str, host: &str) -> Result<()> {
-    for (what, v, extra) in [("user", user, "._-"), ("host", host, "._:[]%-")] {
-        if v.is_empty() {
-            anyhow::bail!("SSH {what} is empty");
-        }
-        if v.starts_with('-') {
-            anyhow::bail!("SSH {what} must not start with '-': {v:?}");
-        }
-        if !v.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c)) {
-            anyhow::bail!("SSH {what} contains invalid characters: {v:?}");
-        }
+    if user.is_empty() {
+        anyhow::bail!("SSH user is empty");
     }
+    if user.starts_with('-') {
+        anyhow::bail!("SSH user must not start with '-': {user:?}");
+    }
+    if !user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        anyhow::bail!("SSH user contains invalid characters: {user:?}");
+    }
+    validate_host("SSH host", host)?;
     Ok(())
 }
 
@@ -146,7 +196,10 @@ fn write_askpass_script() -> Result<std::path::PathBuf> {
     {
         // `.cmd`, because Windows decides what is executable by extension.
         let path = std::env::temp_dir().join(format!("{stem}.cmd"));
-        let mut f = std::fs::File::create(&path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         // Delayed expansion (`!VAR!` rather than `%VAR%`) is the security-
         // relevant part, not a style choice: `echo %VAR%` substitutes the
         // value *before* the line is parsed, so a password containing `&`,
@@ -171,13 +224,14 @@ fn write_askpass_script() -> Result<std::path::PathBuf> {
 
     #[cfg(not(windows))]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         let path = std::env::temp_dir().join(stem);
         {
-            let mut f = std::fs::File::create(&path)?;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-            }
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&path)?;
             // `printf '%s'` rather than `echo`: no trailing newline to strip.
             f.write_all(b"#!/bin/sh\nprintf '%s' \"$TXUI_SSH_PASS\"\n")?;
         }
@@ -375,6 +429,7 @@ impl SshTunnel {
         connect_timeout_secs: Option<u32>,
     ) -> Result<Self> {
         validate_endpoint(ssh_user, ssh_host)?;
+        validate_host("DB host", db_host)?;
         if let Some(jump) = ssh_jump {
             validate_jump(jump)?;
         }
@@ -384,7 +439,7 @@ impl SshTunnel {
         let local_port = listener.local_addr()?.port();
         drop(listener);
 
-        let forward_spec = format!("{}:{}:{}", local_port, db_host, db_port);
+        let forward_spec = format_forward_spec(local_port, db_host, db_port)?;
         let ssh_target   = format!("{}@{}", ssh_user, ssh_host);
 
         // Password auth: askpass script + env, spawn through setsid when available.
@@ -795,6 +850,36 @@ mod tests {
         assert!(validate_jump("$(whoami)@host").is_err());
         assert!(validate_jump("user@host`id`").is_err());
         assert!(validate_jump("user@host\n").is_err());
+        assert!(validate_jump("-oProxyCommand=evil").is_err());
+        assert!(validate_jump("a@h1,-oProxyCommand=evil").is_err());
+        assert!(validate_jump("user@-evil").is_err());
+        assert!(validate_jump("a@h1,").is_err());
+        assert!(validate_jump(",b@h2").is_err());
+    }
+
+    #[test]
+    fn forward_spec_pins_loopback_brackets_ipv6_and_validates_db_host() {
+        assert_eq!(
+            format_forward_spec(54321, "127.0.0.1", 5432).unwrap(),
+            "127.0.0.1:54321:127.0.0.1:5432",
+        );
+        assert_eq!(
+            format_forward_spec(54321, "db.internal", 3306).unwrap(),
+            "127.0.0.1:54321:db.internal:3306",
+        );
+        assert_eq!(
+            format_forward_spec(54321, "::1", 5432).unwrap(),
+            "127.0.0.1:54321:[::1]:5432",
+        );
+        assert_eq!(
+            format_forward_spec(54321, "[2001:db8::1]", 5432).unwrap(),
+            "127.0.0.1:54321:[2001:db8::1]:5432",
+        );
+        assert!(format_forward_spec(54321, "", 5432).is_err());
+        assert!(format_forward_spec(54321, "-evil", 5432).is_err());
+        assert!(format_forward_spec(54321, "[-evil]", 5432).is_err());
+        assert!(format_forward_spec(54321, "db;id", 5432).is_err());
+        assert!(format_forward_spec(54321, "[2001:db8::1", 5432).is_err());
     }
 
     #[test]
@@ -972,6 +1057,12 @@ mod tests {
     fn askpass_guard_deletes_temp_script_when_dropped() {
         let path = write_askpass_script().expect("write askpass script");
         assert!(path.exists(), "script should exist before guard drop");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "askpass helper must be owner-only executable");
+        }
         {
             let guard = AskpassGuard(Some(path.clone()));
             assert_eq!(guard.path(), Some(path.as_path()));

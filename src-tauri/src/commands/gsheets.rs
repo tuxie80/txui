@@ -13,6 +13,22 @@
 use crate::apperror::AppError;
 use crate::db::gcp_iam::{mint_token, SHEETS_SCOPE};
 
+const SHEETS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Validate a Google Sheets spreadsheet ID against `^[A-Za-z0-9_-]{1,256}$` so
+/// user-supplied IDs cannot inject path segments, query strings, or fragments.
+fn validate_spreadsheet_id(id: &str) -> Result<(), AppError> {
+    if id.is_empty()
+        || id.len() > 256
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(AppError::from(
+            "Invalid Google spreadsheet ID: expected 1–256 ASCII letters, digits, '_' or '-'.",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct CreateResponse {
     #[serde(rename = "spreadsheetId")]
@@ -98,14 +114,31 @@ pub async fn gsheets_export(
     columns: Vec<String>,
     rows: Vec<Vec<serde_json::Value>>,
 ) -> Result<String, AppError> {
+    let existing_id = match spreadsheet_id.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            validate_spreadsheet_id(&trimmed)?;
+            Some(trimmed)
+        }
+        None => None,
+    };
+
     let (token, _project) = mint_token(&key_path, SHEETS_SCOPE,
         std::time::Duration::from_secs(crate::db::types::DEFAULT_CONNECT_TIMEOUT_SECS)).await?;
-    let client = reqwest::Client::builder().build()
+    let token = zeroize::Zeroizing::new(token);
+    let client = reqwest::Client::builder()
+        .timeout(SHEETS_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
         .map_err(|e| AppError::from(format!("HTTP client: {e}")))?;
 
-    let id = match spreadsheet_id.filter(|s| !s.trim().is_empty()) {
-        Some(id) => id.trim().to_string(),
-        None => create_spreadsheet(&client, &token, &title, &sheet).await?,
+    let id = match existing_id {
+        Some(id) => id,
+        None => {
+            let created = create_spreadsheet(&client, &token, &title, &sheet).await?;
+            validate_spreadsheet_id(&created)?;
+            created
+        }
     };
 
     let range = a1_range(&sheet);
@@ -126,7 +159,7 @@ pub async fn gsheets_export(
         url_path_encode(&id),
         url_path_encode(&range),
     );
-    let resp = client.put(&url).bearer_auth(&token).json(&body).send().await
+    let resp = client.put(&url).bearer_auth(&*token).json(&body).send().await
         .map_err(|e| AppError::from(format!("Sheets values update failed: {e}")))?;
     if !resp.status().is_success() {
         return Err(api_error("Sheets values update", resp).await);
@@ -165,5 +198,19 @@ mod tests {
         assert_eq!(cell(json!(null)), json!(""));
         assert_eq!(cell(json!({"a": 1})), json!("{\"a\":1}"));
         assert_eq!(cell(json!([1, 2])), json!("[1,2]"));
+    }
+
+    #[test]
+    fn spreadsheet_id_validation_enforces_strict_allowlist() {
+        assert!(validate_spreadsheet_id("1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms").is_ok());
+        assert!(validate_spreadsheet_id("abc_123-XYZ").is_ok());
+        assert!(validate_spreadsheet_id(&"a".repeat(256)).is_ok());
+        assert!(validate_spreadsheet_id("").is_err());
+        assert!(validate_spreadsheet_id(&"a".repeat(257)).is_err());
+        assert!(validate_spreadsheet_id("../other").is_err());
+        assert!(validate_spreadsheet_id("abc/def").is_err());
+        assert!(validate_spreadsheet_id("abc?foo=1").is_err());
+        assert!(validate_spreadsheet_id("abc#frag").is_err());
+        assert!(validate_spreadsheet_id("abc def").is_err());
     }
 }

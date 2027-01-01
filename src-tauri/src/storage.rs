@@ -88,7 +88,11 @@ pub fn migrate_tags_to_labels(c: &mut ConnectionConfig) {
 /// Saves are immediate and atomic — the vault rewrites itself on every change,
 /// so there is no separate "save" for anyone to forget.
 pub async fn save(data_dir: &Path, configs: &HashMap<Uuid, ConnectionConfig>) -> Result<()> {
-    crate::secretstore::save_connections(data_dir, configs)
+    let dir = data_dir.to_path_buf();
+    let configs = configs.clone();
+    tokio::task::spawn_blocking(move || crate::secretstore::save_connections(&dir, &configs))
+        .await
+        .map_err(|e| anyhow::anyhow!("save connections task failed: {e}"))?
 }
 
 pub fn load_folders(data_dir: &Path) -> serde_json::Value {
@@ -96,7 +100,11 @@ pub fn load_folders(data_dir: &Path) -> serde_json::Value {
 }
 
 pub async fn save_folders(data_dir: &Path, folders: &serde_json::Value) -> Result<()> {
-    crate::secretstore::save_folders(data_dir, folders)
+    let dir = data_dir.to_path_buf();
+    let folders = folders.clone();
+    tokio::task::spawn_blocking(move || crate::secretstore::save_folders(&dir, &folders))
+        .await
+        .map_err(|e| anyhow::anyhow!("save folders task failed: {e}"))?
 }
 
 #[cfg(test)]

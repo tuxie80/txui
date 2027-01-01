@@ -115,6 +115,7 @@ async fn run_os_command_with_timeout(
     if let Some(dir) = cwd.as_deref().filter(|d| !d.is_empty()) {
         cmd.current_dir(dir);
     }
+    crate::db::ssh::suppress_console_window(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| format!("could not start {shell}: {e}"))?;
     let mut out_buf = Vec::new();

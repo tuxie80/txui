@@ -35,8 +35,13 @@ fn known_host_name(host: &str, port: u16) -> String {
 }
 
 fn validate_scan_host(host: &str) -> Result<()> {
-    if host.is_empty() || host.starts_with('-')
-        || !host.chars().all(|c| c.is_ascii_alphanumeric() || "._:[]%-".contains(c))
+    if host.starts_with('[') != host.ends_with(']') {
+        anyhow::bail!("SSH host has unbalanced brackets: {host:?}");
+    }
+    let inner = unbracketed_host(host);
+    if inner.is_empty()
+        || inner.starts_with('-')
+        || !inner.chars().all(|c| c.is_ascii_alphanumeric() || "._:%-".contains(c))
     {
         anyhow::bail!("SSH host contains invalid characters: {host:?}");
     }
@@ -114,7 +119,7 @@ pub async fn ssh_host_key_probe(host: String, port: u16) -> Result<Vec<SshHostKe
     validate_scan_host(&host).map_err(|e| e.to_string())?;
     if port == 0 { return Err("SSH port must be between 1 and 65535".into()); }
     let mut cmd = tokio::process::Command::new("ssh-keyscan");
-    cmd.args(["-T", "10", "-p", &port.to_string(), unbracketed_host(&host)])
+    cmd.args(["-T", "10", "-p", &port.to_string(), "--", unbracketed_host(&host)])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     crate::db::ssh::suppress_console_window(&mut cmd);
@@ -182,9 +187,16 @@ pub async fn ssh_agent_status() -> SshAgentStatus {
     if std::env::var_os("SSH_AUTH_SOCK").is_none() {
         return SshAgentStatus { available: false, key_count: 0 };
     }
-    match tokio::process::Command::new("ssh-add").arg("-l").output().await {
+    let mut cmd = tokio::process::Command::new("ssh-add");
+    cmd.arg("-l")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::db::ssh::suppress_console_window(&mut cmd);
+    match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
         // exit 0: one identity per non-empty line.
-        Ok(o) if o.status.success() => {
+        Ok(Ok(o)) if o.status.success() => {
             let n = String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .filter(|l| !l.trim().is_empty())
@@ -192,8 +204,8 @@ pub async fn ssh_agent_status() -> SshAgentStatus {
             SshAgentStatus { available: true, key_count: n }
         }
         // exit 1: agent reachable but holds no identities.
-        Ok(o) if o.status.code() == Some(1) => SshAgentStatus { available: true, key_count: 0 },
-        // exit 2 / spawn failure: no usable agent.
+        Ok(Ok(o)) if o.status.code() == Some(1) => SshAgentStatus { available: true, key_count: 0 },
+        // timeout / exit 2 / spawn failure: no usable agent.
         _ => SshAgentStatus { available: false, key_count: 0 },
     }
 }
@@ -227,8 +239,17 @@ mod tests {
     fn scanner_rejects_endpoint_substitution_and_option_injection() {
         assert!(parse_scanned_key("other.example ssh-ed25519 YWJj", "db.example", 22).is_err());
         assert!(validate_scan_host("-oProxyCommand=evil").is_err());
+        assert!(validate_scan_host("[-fhosts]").is_err());
+        assert!(validate_scan_host("[]").is_err());
+        assert!(validate_scan_host("[2001:db8::1").is_err());
+        assert!(validate_scan_host("2001:db8::1]").is_err());
+        assert!(validate_scan_host("[[2001:db8::1]]").is_err());
+        assert!(validate_scan_host("host[0]").is_err());
         assert!(validate_scan_host("host;id").is_err());
         assert!(validate_scan_host("host\nother").is_err());
+        assert!(validate_scan_host("db.example.com").is_ok());
+        assert!(validate_scan_host("[2001:db8::1]").is_ok());
+        assert!(validate_scan_host("fe80::1%eth0").is_ok());
     }
 
     #[test]

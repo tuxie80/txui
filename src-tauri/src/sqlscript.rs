@@ -14,6 +14,9 @@ use std::time::SystemTime;
 
 pub const DEFAULT_MAX_STATEMENT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STATEMENT_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+/// Default ceiling on total uncompressed bytes decoded from a single script
+/// stream (4 GiB) to stop decompression bombs without blocking real dumps.
+pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -170,8 +173,18 @@ pub fn spawn_scan(
     source: ScriptSource,
     max_statement_bytes: usize,
 ) -> ScanStream {
+    spawn_scan_with_limits(source, max_statement_bytes, DEFAULT_MAX_UNCOMPRESSED_BYTES)
+}
+
+pub(crate) fn spawn_scan_with_limits(
+    source: ScriptSource,
+    max_statement_bytes: usize,
+    max_uncompressed_bytes: u64,
+) -> ScanStream {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let join = tokio::task::spawn_blocking(move || scan_blocking(source, max_statement_bytes, tx));
+    let join = tokio::task::spawn_blocking(move || {
+        scan_blocking(source, max_statement_bytes, max_uncompressed_bytes, tx)
+    });
     (rx, join)
 }
 
@@ -184,6 +197,7 @@ fn send_event(tx: &ScanSender, event: Result<ScriptScanEvent, String>) -> Result
 fn scan_blocking(
     source: ScriptSource,
     max_statement_bytes: usize,
+    max_uncompressed_bytes: u64,
     tx: ScanSender,
 ) -> Result<ScanSummary, String> {
     let hash = SourceHash::new();
@@ -191,14 +205,14 @@ fn scan_blocking(
     let mut statements = 0u64;
     let lines = match source.compression {
         ScriptCompression::Zip => scan_zip(
-            &source, &hash, max_statement_bytes, &tx, &mut uncompressed, &mut statements,
+            &source, &hash, max_statement_bytes, max_uncompressed_bytes, &tx, &mut uncompressed, &mut statements,
         )?,
         ScriptCompression::TarGzip | ScriptCompression::TarXz | ScriptCompression::TarZstd =>
-            scan_tar(&source, &hash, max_statement_bytes, &tx, &mut uncompressed, &mut statements)?,
+            scan_tar(&source, &hash, max_statement_bytes, max_uncompressed_bytes, &tx, &mut uncompressed, &mut statements)?,
         ScriptCompression::Lz4 => {
             let mut reader = source_reader(&source, hash.clone())?;
             let lines = decode_stream(
-                &source, &mut reader, &hash, max_statement_bytes, &tx,
+                &source, &mut reader, &hash, max_statement_bytes, max_uncompressed_bytes, &tx,
                 &mut uncompressed, &mut statements,
             )?;
             validate_lz4_file(&source.path)?;
@@ -207,7 +221,7 @@ fn scan_blocking(
         _ => {
             let mut reader = source_reader(&source, hash.clone())?;
             decode_stream(
-                &source, &mut reader, &hash, max_statement_bytes, &tx,
+                &source, &mut reader, &hash, max_statement_bytes, max_uncompressed_bytes, &tx,
                 &mut uncompressed, &mut statements,
             )?
         }
@@ -287,11 +301,13 @@ fn validate_lz4_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_stream(
     source: &ScriptSource,
     reader: &mut dyn Read,
     hash: &SourceHash,
     max_statement_bytes: usize,
+    max_uncompressed_bytes: u64,
     tx: &ScanSender,
     uncompressed: &mut u64,
     statements: &mut u64,
@@ -304,7 +320,14 @@ fn decode_stream(
         let n = reader.read(&mut buf)
             .map_err(|e| format!("cannot decode {}: {e}", source.path.display()))?;
         if n == 0 { break; }
-        *uncompressed += n as u64;
+        *uncompressed = uncompressed.saturating_add(n as u64);
+        if *uncompressed > max_uncompressed_bytes {
+            return Err(format!(
+                "{} exceeds the {} byte uncompressed script ceiling — refusing potential decompression bomb",
+                source.path.display(),
+                max_uncompressed_bytes,
+            ));
+        }
         let text = utf8.push(&buf[..n]).map_err(|e| format!(
             "{} is not valid UTF-8 at uncompressed byte {}: {e}",
             source.path.display(), *uncompressed - n as u64 + e.valid_up_to as u64,
@@ -348,10 +371,12 @@ fn decode_stream(
     Ok(splitter.line)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_zip(
     source: &ScriptSource,
     hash: &SourceHash,
     max_statement_bytes: usize,
+    max_uncompressed_bytes: u64,
     tx: &ScanSender,
     uncompressed: &mut u64,
     statements: &mut u64,
@@ -387,7 +412,10 @@ fn scan_zip(
         if found > 1 {
             return Err("ZIP archive contains more than one .sql file; select a single-script archive".into());
         }
-        lines = decode_stream(source, &mut entry, hash, max_statement_bytes, tx, uncompressed, statements)?;
+        lines = decode_stream(
+            source, &mut entry, hash, max_statement_bytes, max_uncompressed_bytes,
+            tx, uncompressed, statements,
+        )?;
     }
     if found != 1 {
         return Err("ZIP archive contains no .sql file".into());
@@ -395,10 +423,12 @@ fn scan_zip(
     Ok(lines)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_tar(
     source: &ScriptSource,
     hash: &SourceHash,
     max_statement_bytes: usize,
+    max_uncompressed_bytes: u64,
     tx: &ScanSender,
     uncompressed: &mut u64,
     statements: &mut u64,
@@ -426,7 +456,10 @@ fn scan_tar(
         if found > 1 {
             return Err("tar archive contains more than one .sql file; select a single-script archive".into());
         }
-        lines = decode_stream(source, &mut entry, hash, max_statement_bytes, tx, uncompressed, statements)?;
+        lines = decode_stream(
+            source, &mut entry, hash, max_statement_bytes, max_uncompressed_bytes,
+            tx, uncompressed, statements,
+        )?;
     }
     if found != 1 {
         return Err("tar archive contains no .sql file".into());
@@ -1163,6 +1196,21 @@ mod tests {
         let source = inspect_source(p.to_str().unwrap(), ScriptCompression::Plain).unwrap();
         std::fs::write(&p, b"SELECT 123;").unwrap();
         assert!(ensure_unchanged(&source).is_err());
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn decompression_bomb_is_stopped_at_uncompressed_ceiling() {
+        let payload = "SELECT 1;\n".repeat(20_000); // ~200 KiB uncompressed, <1 KiB gzipped
+        let gz = encode_direct(ScriptCompression::Gzip, payload.as_bytes());
+        let p = temp_file("bomb.sql.gz", &gz);
+        let source = inspect_source(p.to_str().unwrap(), ScriptCompression::Gzip).unwrap();
+        let (mut rx, join) = spawn_scan_with_limits(source, DEFAULT_MAX_STATEMENT_BYTES, 64 * 1024);
+        while let Some(ev) = rx.recv().await {
+            if ev.is_err() { break; }
+        }
+        let err = join.await.unwrap().unwrap_err();
+        assert!(err.contains("uncompressed script ceiling"), "{err}");
         std::fs::remove_file(p).unwrap();
     }
 }

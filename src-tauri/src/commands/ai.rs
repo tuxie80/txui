@@ -10,12 +10,15 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::State;
 use tokio::sync::{oneshot, Mutex};
+use zeroize::Zeroizing;
 
 use crate::apperror::AppError;
 use crate::state::AppState;
 
 const AI_KEY: &str = "ai.apiKey";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 type AiCancelMap = Mutex<HashMap<String, oneshot::Sender<()>>>;
 static AI_CANCELS: OnceLock<AiCancelMap> = OnceLock::new();
 
@@ -25,6 +28,7 @@ fn cancels() -> &'static AiCancelMap {
 
 #[tauri::command]
 pub async fn ai_set_key(key: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    let key = Zeroizing::new(key);
     if key.is_empty() {
         crate::secretstore::delete(&state.data_dir, AI_KEY);
         Ok(())
@@ -36,7 +40,8 @@ pub async fn ai_set_key(key: String, state: State<'_, AppState>) -> Result<(), A
 
 #[tauri::command]
 pub async fn ai_has_key(state: State<'_, AppState>) -> Result<bool, AppError> {
-    Ok(crate::secretstore::get(&state.data_dir, AI_KEY).is_some_and(|s| !s.is_empty()))
+    let key = crate::secretstore::get(&state.data_dir, AI_KEY).map(Zeroizing::new);
+    Ok(key.is_some_and(|s| !s.is_empty()))
 }
 
 fn request_parts(
@@ -115,6 +120,28 @@ fn completion_text(anthropic: bool, value: &Value) -> Result<String, AppError> {
         .ok_or_else(|| AppError::from("AI endpoint returned an empty completion."))
 }
 
+fn is_blocked_metadata_or_link_local(host: &str) -> bool {
+    // AWS IMDSv2 IPv6 endpoint (`fd00:ec2::254`).
+    const AWS_IMDS_V6: std::net::Ipv6Addr =
+        std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("metadata.google.internal") {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unicast_link_local()
+                    || v6 == AWS_IMDS_V6
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+            }
+        };
+    }
+    false
+}
+
 fn validate_ai_endpoint_security(base_url: &str, has_key: bool) -> Result<(), AppError> {
     let base = base_url.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(base)
@@ -122,18 +149,27 @@ fn validate_ai_endpoint_security(base_url: &str, has_key: bool) -> Result<(), Ap
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AppError::from("AI endpoint URL must not contain embedded credentials."));
     }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::from("AI endpoint must be an http:// or https:// URL."));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if is_blocked_metadata_or_link_local(unbracketed) {
+        return Err(AppError::guard(
+            "Refusing to connect to a link-local or cloud metadata endpoint.",
+        ));
+    }
     match parsed.scheme() {
         "https" => Ok(()),
         "http" => {
             if !has_key {
                 return Ok(());
             }
-            let host = parsed.host_str().unwrap_or("");
-            let unbracketed = host
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(host);
-            let is_loopback = unbracketed.eq_ignore_ascii_case("localhost")
+            let normalized = unbracketed.trim_end_matches('.');
+            let is_loopback = normalized.eq_ignore_ascii_case("localhost")
                 || unbracketed.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
             if is_loopback {
                 Ok(())
@@ -147,14 +183,30 @@ fn validate_ai_endpoint_security(base_url: &str, has_key: bool) -> Result<(), Ap
     }
 }
 
+async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, false))
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn complete_with_key(
+async fn complete_with_owned_key(
     provider: &str,
     base_url: &str,
     model: &str,
     system: Option<&str>,
     prompt: &str,
-    key: Option<&str>,
+    key: Option<Zeroizing<String>>,
     timeout: Duration,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Result<String, AppError> {
@@ -170,9 +222,13 @@ async fn complete_with_key(
     if anthropic {
         let key = non_empty_key
             .ok_or_else(|| AppError::from("No AI API key is set — add one in Settings → AI."))?;
-        request = request.header("x-api-key", key).header("anthropic-version", "2023-06-01");
+        request = request.header("x-api-key", key.as_str()).header("anthropic-version", "2023-06-01");
+        drop(key);
     } else if let Some(key) = non_empty_key {
-        request = request.header("authorization", format!("Bearer {key}"));
+        let auth = Zeroizing::new(format!("Bearer {}", key.as_str()));
+        request = request.header("authorization", auth.as_str());
+        drop(auth);
+        drop(key);
     }
 
     let work = async {
@@ -185,11 +241,23 @@ async fn complete_with_key(
         })?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             let snippet: String = text.chars().take(400).collect();
             return Err(AppError::from(format!("AI endpoint returned {status}: {snippet}")));
         }
-        let value: Value = response.json().await
+        let (bytes, truncated) = read_bounded_bytes(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| AppError::from(format!("AI response could not be read: {e}")))?;
+        if truncated {
+            return Err(AppError::from(format!(
+                "AI response exceeded the {} MiB size limit.",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            )));
+        }
+        let value: Value = serde_json::from_slice(&bytes)
             .map_err(|e| AppError::from(format!("AI response was not JSON: {e}")))?;
         let text = completion_text(anthropic, &value)?;
         Ok(text)
@@ -198,6 +266,31 @@ async fn complete_with_key(
         _ = &mut cancelled => Err(AppError::cancelled()),
         result = work => result,
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn complete_with_key(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    system: Option<&str>,
+    prompt: &str,
+    key: Option<&str>,
+    timeout: Duration,
+    cancelled: oneshot::Receiver<()>,
+) -> Result<String, AppError> {
+    complete_with_owned_key(
+        provider,
+        base_url,
+        model,
+        system,
+        prompt,
+        key.map(|k| Zeroizing::new(k.to_string())),
+        timeout,
+        cancelled,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -214,7 +307,7 @@ pub async fn ai_complete(
     if request_id.trim().is_empty() {
         return Err(AppError::from("AI request id is missing."));
     }
-    let key = crate::secretstore::get(&state.data_dir, AI_KEY);
+    let key = crate::secretstore::get(&state.data_dir, AI_KEY).map(Zeroizing::new);
     let (tx, rx) = oneshot::channel();
     {
         let mut active = cancels().lock().await;
@@ -223,9 +316,9 @@ pub async fn ai_complete(
         }
         active.insert(request_id.clone(), tx);
     }
-    let result = complete_with_key(
+    let result = complete_with_owned_key(
         &provider, &base_url, &model, system.as_deref(), &prompt,
-        key.as_deref(), REQUEST_TIMEOUT, rx,
+        key, REQUEST_TIMEOUT, rx,
     ).await;
     cancels().lock().await.remove(&request_id);
     result
@@ -362,5 +455,72 @@ mod tests {
             Some("sk-local"), Duration::from_secs(2), rx2,
         ).await.unwrap_err();
         assert!(redir_err.to_string().contains("302"), "{redir_err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_response_body_is_rejected_at_the_size_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let total = MAX_RESPONSE_BYTES + 16 * 1024;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total}\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let chunk = vec![b' '; 64 * 1024];
+            let mut sent = 0;
+            while sent < total {
+                let n = (total - sent).min(chunk.len());
+                if stream.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                sent += n;
+            }
+        });
+
+        let (_tx, rx) = oneshot::channel();
+        let err = complete_with_key(
+            "openai", &format!("http://{addr}/v1"), "m", None, "p",
+            None, Duration::from_secs(5), rx,
+        ).await.unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
+
+    #[test]
+    fn blocks_link_local_and_cloud_metadata_endpoints_for_all_schemes() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "http://169.254.0.1/v1",
+            "http://[fe80::1]/",
+            "https://[fe80::1]/v1",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "https://[fd00:ec2::254]/v1",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.google.internal./computeMetadata/v1/",
+        ] {
+            for has_key in [false, true] {
+                let err = validate_ai_endpoint_security(url, has_key).unwrap_err();
+                assert_eq!(
+                    err.code,
+                    crate::apperror::ErrorCode::GuardRefused,
+                    "expected GuardRefused for {url} (has_key={has_key}), got {err:?}"
+                );
+            }
+        }
+
+        // Loopback and normal LAN/public hosts remain allowed.
+        assert!(validate_ai_endpoint_security("http://127.0.0.1:11434", false).is_ok());
+        assert!(validate_ai_endpoint_security("http://[::1]:11434", false).is_ok());
+        assert!(validate_ai_endpoint_security("http://localhost:11434", false).is_ok());
+        assert!(validate_ai_endpoint_security("http://192.168.1.10:11434", false).is_ok());
+        assert!(validate_ai_endpoint_security("https://192.168.1.10:11434", true).is_ok());
+        assert!(validate_ai_endpoint_security("https://api.openai.com/v1", true).is_ok());
     }
 }

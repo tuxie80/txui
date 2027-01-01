@@ -8,6 +8,7 @@ import { confirmDialog } from './appDialog.ts';
 
 interface Dialect {
   readonly hashComment: boolean;
+  readonly mysqlDashComment: boolean;
   readonly backslashEscape: boolean;
   readonly eStrings: boolean;
   readonly bracketIdents: boolean;
@@ -15,10 +16,12 @@ interface Dialect {
   readonly dollarStrings: boolean;
   readonly pgSetReadonly: boolean;
   readonly tsqlBatch: boolean;
+  readonly duckdbCopyToWrites: boolean;
 }
 
 const DIALECT_OFF: Dialect = {
   hashComment: false,
+  mysqlDashComment: false,
   backslashEscape: false,
   eStrings: false,
   bracketIdents: false,
@@ -26,10 +29,12 @@ const DIALECT_OFF: Dialect = {
   dollarStrings: false,
   pgSetReadonly: false,
   tsqlBatch: false,
+  duckdbCopyToWrites: false,
 };
 
 const DIALECT_LEGACY: Dialect = {
   hashComment: true,
+  mysqlDashComment: false,
   backslashEscape: true,
   eStrings: true,
   bracketIdents: false,
@@ -37,6 +42,7 @@ const DIALECT_LEGACY: Dialect = {
   dollarStrings: true,
   pgSetReadonly: false,
   tsqlBatch: false,
+  duckdbCopyToWrites: false,
 };
 
 function dialectForEngine(engine?: string): Dialect {
@@ -45,7 +51,7 @@ function dialectForEngine(engine?: string): Dialect {
       return DIALECT_LEGACY;
     case 'mysql':
     case 'mariadb':
-      return { ...DIALECT_OFF, hashComment: true, backslashEscape: true };
+      return { ...DIALECT_OFF, hashComment: true, mysqlDashComment: true, backslashEscape: true };
     case 'postgres':
     case 'postgresql':
       return { ...DIALECT_OFF, eStrings: true, nestedComments: true, dollarStrings: true, pgSetReadonly: true };
@@ -55,7 +61,7 @@ function dialectForEngine(engine?: string): Dialect {
     case 'clickhouse':
       return { ...DIALECT_OFF, backslashEscape: true };
     case 'duckdb':
-      return { ...DIALECT_OFF, eStrings: true, dollarStrings: true };
+      return { ...DIALECT_OFF, eStrings: true, dollarStrings: true, duckdbCopyToWrites: true };
     default:
       return DIALECT_OFF;
   }
@@ -63,6 +69,25 @@ function dialectForEngine(engine?: string): Dialect {
 
 function isIdentBeforeEString(c: string): boolean {
   return /[A-Za-z0-9_$@#]/.test(c);
+}
+
+function isWhitespaceOrControl(c: string): boolean {
+  if (/\s/.test(c)) return true;
+  const code = c.charCodeAt(0);
+  return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+}
+
+/** If `sql[start]` begins a dollar-quote tag (`$$` or `$` [A-Za-z_][A-Za-z0-9_]* `$`),
+ *  return the full tag including both `$` (e.g. `$$` or `$body$`).
+ *  Rejects `$` attached to a preceding identifier (`a$tag$`) and tags starting
+ *  with an ASCII digit (`$1$`, which PostgreSQL lexes as positional param `$1`). */
+function dollarTag(sql: string, start: number): string | undefined {
+  if (sql[start] !== '$') return undefined;
+  if (start > 0 && isIdentBeforeEString(sql[start - 1])) return undefined;
+  let j = start + 1;
+  if (j < sql.length && sql[j] >= '0' && sql[j] <= '9') return undefined;
+  while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
+  return sql[j] === '$' ? sql.slice(start, j + 1) : undefined;
 }
 
 /** Mirror of `blank_dialect` in src-tauri/src/sqlguard.rs — preserves string
@@ -74,7 +99,12 @@ function blankDialect(sql: string, d: Dialect): string {
   let i = 0;
   while (i < n) {
     const c = sql[i];
-    if (c === '-' && sql[i + 1] === '-') {
+    if (
+      c === '-' &&
+      i + 1 < n &&
+      sql[i + 1] === '-' &&
+      (!d.mysqlDashComment || i + 2 >= n || isWhitespaceOrControl(sql[i + 2]))
+    ) {
       while (i < n && sql[i] !== '\n') { out += ' '; i++; }
       continue;
     }
@@ -82,10 +112,16 @@ function blankDialect(sql: string, d: Dialect): string {
       while (i < n && sql[i] !== '\n') { out += ' '; i++; }
       continue;
     }
-    if (c === '/' && sql[i + 1] === '*') {
+    if (c === '/' && i + 1 < n && sql[i + 1] === '*') {
       if (i + 2 < n && (sql[i + 2] === '!' || sql[i + 2] === '+')) {
         out += '   ';
         i += 3;
+        while (i < n && sql[i] >= '0' && sql[i] <= '9') { out += ' '; i++; }
+        continue;
+      }
+      if (i + 3 < n && (sql[i + 2] === 'M' || sql[i + 2] === 'm') && sql[i + 3] === '!') {
+        out += '    ';
+        i += 4;
         while (i < n && sql[i] >= '0' && sql[i] <= '9') { out += ' '; i++; }
         continue;
       }
@@ -93,10 +129,10 @@ function blankDialect(sql: string, d: Dialect): string {
       i += 2;
       let depth = 1;
       while (i < n && depth > 0) {
-        if (d.nestedComments && sql[i] === '/' && sql[i + 1] === '*') {
+        if (d.nestedComments && sql[i] === '/' && i + 1 < n && sql[i + 1] === '*') {
           depth++; out += '  '; i += 2; continue;
         }
-        if (sql[i] === '*' && sql[i + 1] === '/') {
+        if (sql[i] === '*' && i + 1 < n && sql[i + 1] === '/') {
           depth--; out += '  '; i += 2; continue;
         }
         out += ' '; i++;
@@ -104,11 +140,10 @@ function blankDialect(sql: string, d: Dialect): string {
       continue;
     }
     if (c === '$' && d.dollarStrings) {
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
-      if (j < n && sql[j] === '$') {
-        const tag = sql.slice(i, j + 1);
-        const close = sql.indexOf(tag, j + 1);
+      const tag = dollarTag(sql, i);
+      if (tag !== undefined) {
+        const bodyStart = i + tag.length;
+        const close = sql.indexOf(tag, bodyStart);
         const end = close === -1 ? n : close + tag.length;
         out += ' '.repeat(end - i);
         i = end;
@@ -190,29 +225,62 @@ export const WRITE_KEYWORDS = [
   'shutdown', 'purge', 'change', 'install', 'uninstall', 'stop',
   'exec', 'bulk',
 ];
-const WRITE_RE = new RegExp(
-  `^(?:${WRITE_KEYWORDS.join('|')}|set\\s+(?:global|persist(?:_only)?)|start\\b(?!\\s+transaction\\b))\\b`,
-  'i',
-);
+const WRITE_KEYWORD_SET = new Set(WRITE_KEYWORDS);
+// Engine-specific mutating/admin verbs kept outside WRITE_KEYWORDS to match
+// sqlguard.rs (and keep tests/sqlGuardDrift.test.ts in exact sync): MySQL
+// BINLOG, ClickHouse RESTORE/BACKUP/UNDROP, DuckDB EXPORT (EXPORT DATABASE)
+// and CHECKPOINT / FORCE CHECKPOINT.
+const EXTRA_WRITE_KEYWORDS = new Set([
+  'binlog', 'restore', 'backup', 'undrop', 'export', 'checkpoint',
+]);
 
-/** Direction of a COPY statement: true when it loads data in. Mirrors
- *  `copy_writes` in src-tauri/src/sqlguard.rs — only a top-level FROM/TO
- *  counts, and the first one wins. */
-function copyWrites(blanked: string): boolean {
+function firstWord(s: string): string {
+  return (/^[a-z]+/i.exec(s.trimStart())?.[0] ?? '').toLowerCase();
+}
+
+function wordAfter(s: string, kwLen: number): string {
+  return (/^[a-z0-9_]+/i.exec(s.trimStart().slice(kwLen).trimStart())?.[0] ?? '').toLowerCase();
+}
+
+/** Direction of a COPY statement: true when it loads data in, invokes
+ *  `TO PROGRAM` (server-side command execution), or writes local files on
+ *  in-process DuckDB. Mirrors `copy_writes` in src-tauri/src/sqlguard.rs —
+ *  only a top-level FROM/TO counts, and the first one wins. */
+function copyWrites(blanked: string, d: Dialect): boolean {
+  if (d.duckdbCopyToWrites) return true;
   const after = blanked.trimStart().slice(4);
   let depth = 0;
   let word = '';
-  for (const c of after) {
-    if (c === '(') { depth++; word = ''; continue; }
-    if (c === ')') { depth--; word = ''; continue; }
-    if (/[a-z0-9_]/i.test(c)) { word += c.toLowerCase(); continue; }
-    if (depth === 0) {
+  let sawTo = false;
+
+  for (const c of after + '\n') {
+    if (c === '(') {
+      if (depth === 0 && word) {
+        if (sawTo) return word === 'program';
+        if (word === 'from') return true;
+        if (word === 'to') sawTo = true;
+      }
+      depth++;
+      word = '';
+      continue;
+    }
+    if (c === ')') {
+      depth = Math.max(0, depth - 1);
+      word = '';
+      continue;
+    }
+    if (/[a-z0-9_]/i.test(c)) {
+      word += c.toLowerCase();
+      continue;
+    }
+    if (depth === 0 && word) {
+      if (sawTo) return word === 'program';
       if (word === 'from') return true;
-      if (word === 'to')   return false;
+      if (word === 'to') sawTo = true;
     }
     word = '';
   }
-  return depth === 0 && word === 'from';
+  return false;
 }
 
 function hasTopLevelWord(blanked: string, target: string): boolean {
@@ -304,11 +372,28 @@ const TSQL_DANGEROUS_DDL = new Set([
   'drop', 'truncate', 'alter', 'rename', 'grant', 'revoke', 'deny', 'restore', 'shutdown',
 ]);
 
+const TSQL_ROUTINE_KINDS = new Set(['procedure', 'proc', 'function', 'trigger']);
+
+/** True only for T-SQL routine/trigger definitions (`CREATE [OR ALTER]
+ *  PROCEDURE|PROC|FUNCTION|TRIGGER`), whose bodies are stored rather than
+ *  executed immediately. Plain `CREATE TABLE #t (...) DROP TABLE prod_users`
+ *  is NOT a routine definition and must still be scanned for trailing DDL/DML. */
+function tsqlIsRoutineCreate(blanked: string, allowOrAlter: boolean): boolean {
+  const toks = tsqlTokens(blanked);
+  const first = toks[0];
+  if (!first || first.afterDot || first.word !== 'create') return false;
+  const kindIdx =
+    allowOrAlter &&
+    toks[1] && !toks[1].afterDot && toks[1].word === 'or' &&
+    toks[2] && !toks[2].afterDot && toks[2].word === 'alter'
+      ? 3
+      : 1;
+  const kind = toks[kindIdx];
+  return Boolean(kind && !kind.afterDot && TSQL_ROUTINE_KINDS.has(kind.word));
+}
+
 function tsqlStatementIsDangerousDdl(blanked: string): boolean {
-  const m = /^\s*([a-z]+)(?:\s+([a-z0-9_]+))?/i.exec(blanked);
-  const kw = m?.[1]?.toLowerCase() ?? '';
-  const second = m?.[2]?.toLowerCase() ?? '';
-  if (kw === 'create' && second !== 'or') return false;
+  if (tsqlIsRoutineCreate(blanked, false)) return false;
   return tsqlTokens(blanked).some(tok => !tok.afterDot && TSQL_DANGEROUS_DDL.has(tok.word));
 }
 
@@ -318,8 +403,7 @@ const TSQL_STMT_BOUNDARY_VERBS = new Set([
 ]);
 
 function tsqlUnfilteredUpdel(s: string): boolean {
-  const kw = /^\s*([a-z]+)/i.exec(s)?.[1].toLowerCase() ?? '';
-  if (kw === 'create') return false;
+  if (tsqlIsRoutineCreate(s, true)) return false;
   const pending: boolean[] = [false];
   let depth = 0;
   let word = '';
@@ -388,10 +472,12 @@ export function isWriteStatement(sql: string, engine?: string): boolean {
   const b = blankDialect(sql, d);
   if (d.pgSetReadonly) {
     // The read-only-backstop flips hide from blanked text (quoted GUC names,
-    // SET SESSION CHARACTERISTICS), so PG SETs are additionally judged on the
-    // RAW statement — mirrors is_write_for in sqlguard.rs.
+    // SET SESSION CHARACTERISTICS / SET TRANSACTION / BEGIN / START TRANSACTION
+    // ... READ WRITE, and set_config(...)), so PostgreSQL statements are
+    // additionally judged on the RAW statement — mirrors is_write_for in
+    // sqlguard.rs.
     return splitAligned(sql, b).some(([raw, bl]) =>
-      statementIsWrite(bl, d) || (/^\s*set\b/i.test(bl) && pgSetFlipsReadonly(raw)));
+      statementIsWrite(bl, d) || (bl.trim() !== '' && pgSetFlipsReadonly(raw)));
   }
   return b.split(';').some(s => statementIsWrite(s, d));
 }
@@ -420,6 +506,7 @@ function splitAligned(raw: string, blanked: string): Array<[string, string]> {
 type PgTok =
   | { readonly t: 'word' | 'quoted'; readonly v: string }
   | { readonly t: 'dot' }
+  | { readonly t: 'lparen' }
   | { readonly t: 'other' };
 
 function pgSetTokens(raw: string): PgTok[] {
@@ -469,11 +556,10 @@ function pgSetTokens(raw: string): PgTok[] {
       continue;
     }
     if (c === '$') {
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_]/.test(raw[j])) j++;
-      if (raw[j] === '$') {
-        const tag = raw.slice(i, j + 1);
-        const close = raw.indexOf(tag, j + 1);
+      const tag = dollarTag(raw, i);
+      if (tag !== undefined) {
+        const bodyStart = i + tag.length;
+        const close = raw.indexOf(tag, bodyStart);
         i = close === -1 ? n : close + tag.length;
         out.push({ t: 'other' });
         continue;
@@ -504,17 +590,22 @@ function pgSetTokens(raw: string): PgTok[] {
       continue;
     }
     if (c === '.') out.push({ t: 'dot' });
+    else if (c === '(') out.push({ t: 'lparen' });
     i++;
   }
   return out;
 }
 
 /** PostgreSQL-only: does this RAW (single) statement flip the driver-level
- *  read-only backstop the pool sets at connect? Catches every spelling of
- *  SET [SESSION|LOCAL] (default_)transaction_read_only — bare, "quoted", or
- *  the last component of a dotted name — plus SET SESSION CHARACTERISTICS AS
- *  TRANSACTION … READ WRITE, which never names the GUC. Mirror of
- *  `pg_set_flips_readonly` in sqlguard.rs. */
+ *  read-only backstop the pool sets at connect? Catches every spelling of:
+ *  - `SET [SESSION|LOCAL] {default_transaction_read_only|transaction_read_only}`
+ *    (bare, `"quoted"`, or dotted)
+ *  - `SET SESSION CHARACTERISTICS AS TRANSACTION … READ WRITE`
+ *  - `SET [SESSION|LOCAL] TRANSACTION … READ WRITE`
+ *  - `BEGIN [WORK|TRANSACTION] … READ WRITE`
+ *  - `START TRANSACTION … READ WRITE`
+ *  - `set_config(…)` (including `"set_config"(…)` / `pg_catalog.set_config(…)`)
+ *  Mirror of `pg_set_flips_readonly` in sqlguard.rs. */
 function pgSetFlipsReadonly(raw: string): boolean {
   const toks = pgSetTokens(raw);
   const word = (i: number): string | undefined => {
@@ -525,18 +616,37 @@ function pgSetFlipsReadonly(raw: string): boolean {
     const t = toks[i];
     return t && (t.t === 'word' || t.t === 'quoted') ? t.v : undefined;
   };
+  const hasReadWrite = (from: number): boolean => {
+    for (let k = from; k + 1 < toks.length; k++) {
+      if (word(k) === 'read' && word(k + 1) === 'write') return true;
+    }
+    return false;
+  };
+  // `set_config(...)` can flip any GUC (including dynamically computed names
+  // like `'transaction_' || 'read_only'`), so any call to it is blocked on a
+  // read-only PostgreSQL session.
+  for (let k = 0; k + 1 < toks.length; k++) {
+    if (component(k) === 'set_config' && toks[k + 1]?.t === 'lparen') return true;
+  }
+  if (word(0) === 'begin') {
+    return hasReadWrite(1);
+  }
+  if (word(0) === 'start' && word(1) === 'transaction') {
+    return hasReadWrite(2);
+  }
   if (word(0) !== 'set') return false;
   let i = 1;
   if (word(i) === 'session' || word(i) === 'local') {
     if (word(i + 1) === 'characteristics') {
       // Only the READ WRITE mode undoes the backstop; READ ONLY and the
       // ISOLATION LEVEL / DEFERRABLE modes stay allowed.
-      for (let j = i + 2; j + 1 < toks.length; j++) {
-        if (word(j) === 'read' && word(j + 1) === 'write') return true;
-      }
-      return false;
+      return hasReadWrite(i + 2);
     }
     i += 1;
+  }
+  if (word(i) === 'transaction') {
+    // SET [LOCAL|SESSION] TRANSACTION <mode>[, …] — block READ WRITE.
+    return hasReadWrite(i + 1);
   }
   // configuration_parameter := component (. component)*
   let last = component(i);
@@ -555,26 +665,33 @@ function pgSetFlipsReadonly(raw: string): boolean {
 function statementIsWrite(blanked: string, d: Dialect): boolean {
   const head = blanked.trimStart();
   if (d.tsqlBatch && tsqlStatementIsWrite(head)) return true;
-  if (WRITE_RE.test(head)) return true;
-  const kw = /^[a-z]+/i.exec(head)?.[0].toLowerCase() ?? '';
+  const kw = firstWord(head);
+  if (!kw) return false;
+  if (WRITE_KEYWORD_SET.has(kw) || EXTRA_WRITE_KEYWORDS.has(kw)) return true;
+  if (kw === 'force' && wordAfter(head, kw.length) === 'checkpoint') return true;
 
   if (kw === 'set') {
-    // SET GLOBAL/PERSIST already matched via WRITE_RE. On PostgreSQL the
-    // read-only-backstop flips (SET (default_)transaction_read_only in all
-    // its quoted/dotted spellings, SET SESSION CHARACTERISTICS … READ WRITE)
-    // are judged on the RAW statement by pgSetFlipsReadonly in
-    // isWriteStatement — on blanked text a quoted GUC name is invisible.
-    return false;
+    // SET GLOBAL / SET PERSIST / SET PERSIST_ONLY mutate server state;
+    // session/user variables do not. On PostgreSQL the read-only-backstop
+    // flips are judged on the RAW statement by pgSetFlipsReadonly in
+    // isWriteStatement.
+    const second = wordAfter(head, kw.length);
+    return second === 'global' || second === 'persist' || second === 'persist_only';
+  }
+  if (kw === 'start') {
+    // START TRANSACTION is BEGIN's other spelling — not a write. Every other
+    // START (REPLICA / SLAVE / GROUP_REPLICATION / ALL SLAVES) is admin.
+    return wordAfter(head, kw.length) !== 'transaction';
   }
   if (kw === 'copy') {
-    // COPY … FROM loads rows in; COPY … TO exports. Only the FROM/TO at paren
-    // depth 0 decides — the FROM inside `COPY (SELECT … FROM t) TO …` must not
-    // make an export look like a write.
-    return copyWrites(head);
+    // COPY … FROM loads rows in; COPY … TO exports unless `TO PROGRAM`
+    // (shell exec); on in-process DuckDB `COPY … TO` writes local files.
+    return copyWrites(head, d);
   }
   if (kw === 'prepare') {
     // PREPARE w AS INSERT … parks a write for a later EXECUTE.
-    return /\b(insert|update|delete|merge|create|drop|alter|truncate)\b/i.test(head);
+    const rest = head.slice(kw.length);
+    return /\b(insert|update|delete|merge|create|drop|alter|truncate)\b/i.test(rest);
   }
   if (kw === 'select') {
     // SELECT … INTO new_table creates and fills a table (T-SQL's table-creating
@@ -590,8 +707,7 @@ function statementIsWrite(blanked: string, d: Dialect): boolean {
   if (kw === 'explain' || kw === 'describe' || kw === 'desc') {
     // Drop the EXPLAIN keyword, ALL ANALYZE/VERBOSE/FORMAT option words and a
     // (…) option list, then re-test the underlying statement. Mirrors
-    // `strip_explain` in sqlguard.rs (the previous single-regex pass removed
-    // only one option word, so EXPLAIN ANALYZE VERBOSE DELETE slipped by).
+    // `strip_explain` in sqlguard.rs.
     const rest = stripExplain(head);
     return rest !== '' && statementIsWrite(rest, d);
   }
@@ -666,13 +782,28 @@ export function isUnfilteredWrite(sql: string, engine?: string): boolean {
     : b.split(';').some(unfilteredUpdel);
 }
 
+/** If `blanked` is an `EXPLAIN` with `ANALYZE`/`ANALYSE` (which actually
+ *  executes the inner statement), return that inner statement. Mirrors
+ *  `explain_analyze_inner` in src-tauri/src/sqlguard.rs. */
+function explainAnalyzeInner(blanked: string): string | undefined {
+  const trimmed = blanked.trimStart();
+  const kw = firstWord(trimmed);
+  if (kw !== 'explain') return undefined;
+  const rest = stripExplain(trimmed);
+  const optsLen = Math.max(0, trimmed.length - rest.length);
+  const opts = trimmed.slice(kw.length, optsLen);
+  return /\b(analyze|analyse)\b/i.test(opts) ? rest : undefined;
+}
+
 /** One blanked statement: does it contain an UPDATE/DELETE with no WHERE at
  *  the *same paren depth*? A `where` inside a subquery or CTE body must not
  *  excuse a WHERE-less outer write, and a data-modifying CTE's inner
  *  DELETE/UPDATE is judged by the WHERE inside its own parens. Mirrors
  *  `unfiltered_updel` in src-tauri/src/sqlguard.rs. */
 function unfilteredUpdel(s: string): boolean {
-  const kw = /^\s*([a-z]+)/i.exec(s)?.[1].toLowerCase() ?? '';
+  const inner = explainAnalyzeInner(s);
+  if (inner !== undefined) return unfilteredUpdel(inner);
+  const kw = firstWord(s);
   if (kw !== 'update' && kw !== 'delete' && kw !== 'with') return false;
   // pending[d] = an UPDATE/DELETE verb seen at paren depth d, no WHERE yet
   const pending: boolean[] = [false];
@@ -717,7 +848,7 @@ export const DANGEROUS_DDL_KEYWORDS = new Set([
 export function isDangerousDdl(sql: string, engine?: string): boolean {
   const d = dialectForEngine(engine);
   return blankDialect(sql, d).split(';').some(s => {
-    const kw = /^\s*([a-z]+)/i.exec(s)?.[1].toLowerCase() ?? '';
+    const kw = firstWord(s);
     if (DANGEROUS_DDL_KEYWORDS.has(kw)) return true;
     if (d.tsqlBatch && tsqlStatementIsDangerousDdl(s)) return true;
     // PostgreSQL maintenance that takes an ACCESS EXCLUSIVE lock and rewrites
@@ -731,6 +862,9 @@ export function isDangerousDdl(sql: string, engine?: string): boolean {
       case 'cluster': return true;
       case 'reindex':
       case 'refresh': return !/\bconcurrently\b/i.test(s);
+      // PostgreSQL anonymous DO blocks execute an opaque body (blanked as a
+      // string literal) that can run arbitrary DROP/TRUNCATE/DELETE.
+      case 'do':      return d.pgSetReadonly;
       default:        return false;
     }
   });

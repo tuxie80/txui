@@ -7,7 +7,26 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDangerousDdl, isDmlStatement, isReadFamilyStatement, isUnfilteredWrite, isWriteStatement } from '../src/utils/sqlGuard.ts';
+
+interface SqlGuardVector {
+  readonly id: string;
+  readonly engine: string | null;
+  readonly sql: string;
+  readonly is_write: boolean;
+  readonly is_dangerous_ddl: boolean;
+  readonly is_unfiltered_write: boolean;
+}
+
+interface SqlGuardVectorFile {
+  readonly version: number;
+  readonly vectors: readonly SqlGuardVector[];
+}
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 test('each destructive keyword is caught', () => {
   assert.ok(isDangerousDdl('DROP TABLE t'));
@@ -469,5 +488,33 @@ test('H2: T-SQL semicolon-less batches and control-flow prefixes are guarded', (
     assert.ok(!isWriteStatement(readSql, 'sqlserver'), `false positive on T-SQL read: ${readSql}`);
     assert.ok(!isDangerousDdl(readSql, 'sqlserver'), `false DDL on T-SQL read: ${readSql}`);
     assert.ok(!isUnfilteredWrite(readSql, 'sqlserver'), `false unfiltered on T-SQL read: ${readSql}`);
+  }
+});
+
+// ── Cross-tier conformance vectors (shared with src-tauri/tests/sqlguard_conformance.rs)
+
+test('shared sqlguard-vectors.json conformance fixture matches TS guard 100%', () => {
+  const fixturePath = join(ROOT, 'tests/fixtures/sqlguard-vectors.json');
+  const parsed = JSON.parse(readFileSync(fixturePath, 'utf8')) as SqlGuardVectorFile;
+  assert.equal(parsed.version, 1);
+  assert.ok(parsed.vectors.length >= 50, `expected >= 50 vectors, got ${parsed.vectors.length}`);
+
+  const seenIds = new Set<string>();
+  const seenEngines = new Set<string | null>();
+
+  for (const vec of parsed.vectors) {
+    assert.ok(!seenIds.has(vec.id), `duplicate vector id: ${vec.id}`);
+    seenIds.add(vec.id);
+    seenEngines.add(vec.engine);
+
+    const engine = vec.engine ?? undefined;
+    const label = `[${vec.id}] (engine=${String(vec.engine)}) sql=${JSON.stringify(vec.sql)}`;
+    assert.equal(isWriteStatement(vec.sql, engine), vec.is_write, `isWriteStatement mismatch for ${label}`);
+    assert.equal(isDangerousDdl(vec.sql, engine), vec.is_dangerous_ddl, `isDangerousDdl mismatch for ${label}`);
+    assert.equal(isUnfilteredWrite(vec.sql, engine), vec.is_unfiltered_write, `isUnfilteredWrite mismatch for ${label}`);
+  }
+
+  for (const requiredEngine of ['mysql', 'postgres', 'sqlite', 'clickhouse', 'duckdb', 'sqlserver', 'parquet', null]) {
+    assert.ok(seenEngines.has(requiredEngine), `conformance fixture missing coverage for engine=${String(requiredEngine)}`);
   }
 });

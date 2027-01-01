@@ -85,6 +85,15 @@ pub struct Contents {
     pub secrets: BTreeMap<String, String>,
 }
 
+impl Drop for Contents {
+    fn drop(&mut self) {
+        for v in self.secrets.values_mut() {
+            v.zeroize();
+        }
+        self.secrets.clear();
+    }
+}
+
 /// The envelope on disk. Everything outside `ciphertext` must be readable to
 /// derive the key, and is therefore public by design.
 #[derive(Debug, Serialize, Deserialize)]
@@ -190,12 +199,12 @@ pub fn encode_with(contents: &Contents, k: &VaultKey) -> Result<String> {
     rand::rngs::OsRng.try_fill_bytes(&mut nonce).map_err(|e| anyhow!("no secure randomness: {e}"))?;
 
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(k.key.as_ref()));
-    let mut plain = serde_json::to_vec(contents)?;
+    let plain = Zeroizing::new(serde_json::to_vec(contents)?);
     let aad = header_aad(FORMAT, &k.salt, k.mem_kib, k.passes, k.lanes);
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: &plain, aad: &aad })
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_slice(), aad: &aad })
         .map_err(|_| anyhow!("encryption failed"))?;
-    plain.zeroize();
+    drop(plain);
 
     let mut blob = nonce.to_vec();
     blob.extend_from_slice(&ct);
@@ -255,14 +264,16 @@ pub fn decode_with_key(text: &str, password: &str) -> Result<(Contents, VaultKey
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
     let (nonce, ct) = blob.split_at(12);
     let aad = header_aad(e.format, &salt, e.kdf_mem_kib, e.kdf_passes, e.kdf_lanes);
-    let mut pt = cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
-        // AES-GCM cannot tell a wrong key from tampering, and the wrong
-        // password is overwhelmingly the likelier of the two.
-        .map_err(|_| anyhow!("wrong password"))?;
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
+            // AES-GCM cannot tell a wrong key from tampering, and the wrong
+            // password is overwhelmingly the likelier of the two.
+            .map_err(|_| anyhow!("wrong password"))?,
+    );
     let contents: Contents = serde_json::from_slice(&pt)
         .map_err(|e| anyhow!("the vault decrypted but its contents are not valid: {e}"))?;
-    pt.zeroize();
+    drop(pt);
 
     let mut salt_arr = [0u8; 16];
     salt_arr.copy_from_slice(&salt);   // length checked at decode above
@@ -284,47 +295,45 @@ pub fn decode(text: &str, password: &str) -> Result<Contents> {
 
 /// Write atomically, owner-only. A crash mid-write must never leave a
 /// half-written vault, because there is no second copy of it.
+///
+/// Uses a unique temp filename with `create_new(true)` and `0o600` at creation
+/// time on Unix (no TOCTOU permission window or symlink collision).
 pub fn write_with(target: &Path, contents: &Contents, k: &VaultKey) -> Result<()> {
     use std::io::Write;
     let text = encode_with(contents, k)?;
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = target.with_extension("txui.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        restrict_to_owner(&f)?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault.txui");
+    let tmp = target.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows the vault file inherits the per-user profile ACL.
+            let _ = &opts;
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, target)?;
-    Ok(())
-}
-
-/// Make the file readable by its owner and nobody else.
-///
-/// The contents are encrypted, so this is defence in depth rather than the
-/// thing standing between an attacker and the secrets. It still matters: a
-/// vault file that any local account can copy is a vault an attacker can take
-/// away and grind offline at their leisure.
-///
-/// Unix gets `0o600`. Windows has no mode bits — the file inherits the
-/// directory's ACL — so the equivalent is to mark it hidden+system, which keeps
-/// it out of casual view, and to rely on the per-user `%APPDATA%` ACL that
-/// already restricts the directory. A real DACL rewrite needs `windows-acl`
-/// or raw Win32; that is deliberately not pulled in for a file whose contents
-/// are already AES-GCM encrypted. The difference is documented in
-/// docs/PORTABILITY.md rather than left as a silent gap.
-fn restrict_to_owner(f: &std::fs::File) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        // Touch the handle so the signature is honest on every platform.
-        let _ = f.metadata()?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(())
 }
@@ -370,14 +379,6 @@ mod tests {
             }),
             secrets,
         }
-    }
-
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("txui-vf-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p = d.join(name);
-        let _ = std::fs::remove_file(&p);
-        p
     }
 
     #[test]
@@ -502,14 +503,28 @@ mod tests {
 
     #[test]
     fn writing_is_atomic_and_leaves_no_temp_file() {
-        let p = tmp("atomic.txui");
+        let dir = std::env::temp_dir().join(format!("txui-vf-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("atomic.txui");
         write(&p, &sample(), "a-good-password").unwrap();
         assert!(p.exists());
         assert!(!p.with_extension("txui.tmp").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(read(&p, "a-good-password").unwrap().connections.len(), 1);
         assert!(password_opens(&p, "a-good-password"));
         assert!(!password_opens(&p, "wrong-password"));
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
