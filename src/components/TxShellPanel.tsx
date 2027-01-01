@@ -17,6 +17,7 @@ import { quoteIdent } from '../utils/sqlIdent';
 import { isWriteStatement } from '../utils/sqlGuard';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
+import { killCandidates, type KillCandidate } from '../api/tauri';
 import { audited } from '../utils/panelAudit';
 import type { QueryResult, Session } from '../types';
 import { ResultGrid } from './ResultGrid';
@@ -50,13 +51,6 @@ type GenEvent =
 interface OsOutput {
   stdout: string; stderr: string; code: number | null;
   truncated: boolean; timed_out: boolean; ms: number;
-}
-
-interface ShellProcess {
-  id: number; user: string; host: string; db: string; command: string;
-  time: number; state: string; info: string; trxAge: number;
-  blocking: number[]; blockedBy: number[]; isSelf: boolean; isSystem: boolean;
-  queryId: string | null;
 }
 
 interface KillOutcome { id: number; ok: boolean; error: string | null; statement: string }
@@ -279,9 +273,7 @@ export function TxShellPanel({ session, openSessions, onExplain, onClose }: Prop
       }
       case 'ps': {
         try {
-          const procs = await invoke<ShellProcess[]>('kill_candidates', {
-            sessionId: session.sessionId, includeIdle: true,
-          });
+          const procs: KillCandidate[] = await killCandidates(session.sessionId, true);
           push({ kind: 'result', sql: '\\ps', ms: 0, result: {
             columns: [
               { name: 'id', type_name: 'bigint', nullable: false },
@@ -309,9 +301,7 @@ export function TxShellPanel({ session, openSessions, onExplain, onClose }: Prop
         const requested = args[0];
         if (!requested) return say('Usage: `\\kill <id>` — find ids with `\\ps`.', 'err');
         try {
-          const procs = await invoke<ShellProcess[]>('kill_candidates', {
-            sessionId: session.sessionId, includeIdle: true,
-          });
+          const procs: KillCandidate[] = await killCandidates(session.sessionId, true);
           const hit = procs.find(p => p.queryId === requested)
             ?? procs.find(p => String(p.id) === requested);
           if (!hit) return say(`No running process matches \`${requested}\`.`, 'err');

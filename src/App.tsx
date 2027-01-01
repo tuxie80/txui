@@ -18,6 +18,7 @@ import { Sidebar } from './components/Sidebar';
 import { ConnectionForm } from './components/ConnectionForm';
 import { QueryTabs } from './components/QueryTabs';
 import { SchemaTree } from './components/SchemaTree';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { EngineLogo } from './components/engineLogos';
 import { tabStyle } from './utils/tabStyle';
 import { nextScratchName } from './utils/scratch';
@@ -64,13 +65,19 @@ const HypoIndexPanel = lazy(() =>
 // the entry chunk when the window is opened at most once per release.
 const WhatsNewModal = lazy(() =>
   import('./components/WhatsNewModal').then(m => ({ default: m.WhatsNewModal })));
-import type { ConnectionConfig, Engine, Session, QueryResult } from './types';
+import type { ConnectionConfig, Engine, Session } from './types';
+import { sqlfileOpen } from './api/tauri';
+import {
+  emitAppEvent, markSessionMounted, markSessionUnmounted, queueOrEmitForSession,
+} from './utils/appEvents';
+import { forgetPaletteCatalog, loadPaletteCatalog } from './utils/paletteCatalog';
 import { ConnectionsStore } from './store/connections';
 import { replayApi, type ReplayProbe } from './lib/replay';
 import { forgetPrivileges } from './store/sessionPrivileges';
 import { forgetDuckdbSpatial } from './store/duckdbSpatial';
 import { forgetFlavor } from './store/serverFlavors';
 import { clearSchemaScan } from './store/schemaScan';
+import { hydrateFolderMeta } from './store/folderMeta';
 import { restoreRunLog, addLog } from './store/logStore';
 import { connLogEntry, connLogTarget } from './utils/connLog';
 import type { ConnLogDetail } from './utils/connLog';
@@ -128,6 +135,23 @@ export default function App() {
   // read the CURRENT active session without stale render closures.
   const activeSessionRef = useRef<string | null>(null);
   useEffect(() => { activeSessionRef.current = activeSessionId; }, [activeSessionId]);
+  // Track mounted session workspaces so events queued during cross-connection
+  // drill-in flush only after the target QueryTabs has mounted its listeners.
+  const mountedSessionsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const current = new Set(sessions.map(s => s.sessionId));
+    for (const id of mountedSessionsRef.current) {
+      if (!current.has(id)) markSessionUnmounted(id);
+    }
+    for (const id of current) {
+      if (!mountedSessionsRef.current.has(id)) markSessionMounted(id);
+    }
+    mountedSessionsRef.current = current;
+  }, [sessions]);
+  useEffect(() => () => {
+    for (const id of mountedSessionsRef.current) markSessionUnmounted(id);
+    mountedSessionsRef.current.clear();
+  }, []);
   const updateActiveSessionId = useCallback((id: string | null) => {
     activeSessionRef.current = id;
     setActiveSessionId(id);
@@ -235,10 +259,10 @@ export default function App() {
   const [treeW, dragTree] = useResizable('dbgui.treeW', 240, 150, 520, 'x');
   const [sidebarHidden, setSidebarHidden] = useState<boolean>(
     () => localStorage.getItem('dbgui.sidebarHidden') === '1');
-  const toggleSidebar = () => setSidebarHidden(h => {
+  const toggleSidebar = useCallback(() => setSidebarHidden(h => {
     try { localStorage.setItem('dbgui.sidebarHidden', h ? '0' : '1'); } catch { /* quota */ }
     return !h;
-  });
+  }), []);
   /**
    * Zen mode: hide the connections sidebar and the status bar, keep the tab
    * strip and the work. Session-only by design (no pref) — it is a posture
@@ -291,13 +315,11 @@ export default function App() {
             connectionId: c.id, sessionId, connectionName: c.name, engine: c.engine,
             environment: c.environment, readOnly: c.read_only, color: c.color, filePath: c.file_path,
           });
-          setTimeout(() => {
-            window.dispatchEvent(new CustomEvent('dbgui:toggle-panel', { detail: { panel: 'replication' } }));
-            if (d.galera) window.dispatchEvent(new CustomEvent('dbgui:galera-tab'));
-            // The just-opened session is the active one; QueryTabs' onNewTab
-            // adds the fresh query tab to it (and activates it last).
-            if (d.newTab) window.dispatchEvent(new CustomEvent('dbgui:new-tab'));
-          }, 250);
+          queueOrEmitForSession(sessionId, 'dbgui:toggle-panel', { panel: 'replication' });
+          if (d.galera) queueOrEmitForSession(sessionId, 'dbgui:galera-tab');
+          // The just-opened session is the active one; QueryTabs' onNewTab
+          // adds the fresh query tab to it (and activates it last).
+          if (d.newTab) queueOrEmitForSession(sessionId, 'dbgui:new-tab');
         } catch { /* the connect failure is logged by the normal paths */ }
       })();
     };
@@ -307,6 +329,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const insertTextRef = useRef<((text: string) => void) | null>(null);
+  const handleTreeInsertText = useCallback((text: string) => {
+    insertTextRef.current?.(text);
+  }, []);
+  const handleTreeBrowseTable = useCallback((table: string, kind?: string) => {
+    window.dispatchEvent(new CustomEvent('dbgui:browse-table', { detail: { table, kind } }));
+  }, []);
+  const handleTreeCollapse = useCallback(() => toggleTree(true), [toggleTree]);
+  const handleTreeExpand = useCallback(() => toggleTree(false), [toggleTree]);
+  const handleUnlockOpened = useCallback(() => {
+    void hydrateFolderMeta(true);
+    window.dispatchEvent(new CustomEvent('dbgui:connections-changed'));
+  }, []);
   // Where the user was before opening a utility view — × restores it
   const [prevView, setPrevView] = useState<{ view: View; activeSessionId: string | null } | null>(null);
   // Disconnect guard: what is still running on the session(s) being closed.
@@ -418,6 +452,7 @@ export default function App() {
     const ask = prodAckAsk;
     setProdAckAsk(null);
     if (!ask) return;
+    markSessionUnmounted(ask.session.sessionId);
     // Abort the open: close the backend session that was already established.
     ConnectionsStore.close(ask.session.sessionId).catch(() => {});
     window.dispatchEvent(new CustomEvent('dbgui:conn-log', {
@@ -541,10 +576,7 @@ export default function App() {
             // `sqlfile_open`, not `read_text_file`: it detects the encoding
             // (a CP1250 dump is not an error) and the line endings, and
             // reports the mtime so a later save can spot an outside change.
-            const f = await invoke<{
-              text: string; encoding: string; detected: boolean;
-              eol: string; mtimeMs: number; lossy: boolean;
-            }>('sqlfile_open', { path });
+            const f = await sqlfileOpen(path);
             fire('dbgui:open-sql-file', {
               path, sql: f.text, encoding: f.encoding, eol: f.eol, mtimeMs: f.mtimeMs,
             });
@@ -676,13 +708,14 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [sessions, updateActiveSessionId]);
+  }, [sessions, toggleSidebar, updateActiveSessionId]);
 
   // Refresh the active session's schema tree when a panel creates objects
   useEffect(() => {
     // treeFresh: the dispatcher (the tree's own ↻) already re-listed the
     // tree — the event then only re-sweeps the completion cache.
     const onChanged = (e: Event) => {
+      if (activeSessionId) forgetPaletteCatalog(activeSessionId);
       if ((e as CustomEvent<{ treeFresh?: boolean }>).detail?.treeFresh) return;
       if (activeSessionId) bumpSchemaRefresh(activeSessionId);
     };
@@ -733,116 +766,40 @@ export default function App() {
     // Non-SQL engines have no catalog sweep to run (MongoDB's tree is the
     // SchemaTree's own; Redis has no schema at all). Parquet is excluded too:
     // it reads files, not a catalog, so it would fall into the MySQL
-    // information_schema branch below, the driver would reject it, and the
+    // information_schema branch, the driver would reject it, and the
     // `catch { return null }` would leave the palette's object/column
     // sections silently empty.
     if (!s || s.engine === 'redis' || s.engine === 'mongodb' || s.engine === 'parquet') { setObjectItems([]); setColumnItems([]); return; }
-    const q = (sql: string) => invoke<QueryResult>('monitor_query', { sessionId: s.sessionId, sql });
-    // sqlite_master is per-database — one UNION over every attached db.
-    const lit = (v: string) => `'${v.replace(/'/g, "''")}'`;
-    const ident = (v: string) => `"${v.replace(/"/g, '""')}"`;
-    const sqliteDbs = async (): Promise<string[]> =>
-      (await q('SELECT name FROM pragma_database_list ORDER BY seq')).rows.map(r => String(r[0]));
-
-    const loadObjects = async (): Promise<QueryResult | null> => {
-      try {
-        if (s.engine === 'sqlite') {
-          const dbs = await sqliteDbs();
-          const union = (dbs.length > 0 ? dbs : ['main']).map(d =>
-            `SELECT ${lit(d)} AS db, name, type FROM ${ident(d)}.sqlite_master ` +
-            `WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'`).join(' UNION ALL ');
-          return await q(`${union} LIMIT 5000`);
+    // 6-engine catalog sweep + 60s per-session TTL cache live in
+    // utils/paletteCatalog.ts (SQLite uses `JOIN pragma_table_xinfo(m.name) p`
+    // with `p.hidden IN (0,2,3)` so generated columns join the palette;
+    // PostgreSQL uses pg_catalog so materialized views are included).
+    let cancelled = false;
+    void loadPaletteCatalog(s.sessionId, s.engine).then(catalog => {
+      if (cancelled) return;
+      setObjectItems(catalog.objects.map(obj => {
+        if (obj.kind === 'table' || obj.kind === 'view') {
+          return {
+            id: `obj-${obj.qualified}`, label: obj.name, section: 'table' as const, qualified: obj.qualified,
+            hint: `${obj.kind} · ${obj.schema}`, icon: <ObjectKindIcon kind={obj.kind} />,
+            action: () => emitAppEvent('dbgui:browse-table', { table: obj.qualified }),
+          };
         }
-        if (s.engine === 'duckdb') {
-          // The catalog functions span every attached database, so the catalog
-          // name rides in the "schema" half — the qualified form is the tree's
-          // three-level "db.schema.name", which browse and insert both accept.
-          return await q(
-            "SELECT database_name || '.' || schema_name, table_name, 'table' FROM duckdb_tables() WHERE NOT internal " +
-            "UNION ALL SELECT database_name || '.' || schema_name, view_name, 'view' FROM duckdb_views() WHERE NOT internal " +
-            "UNION ALL SELECT database_name || '.' || schema_name, function_name, 'function' FROM duckdb_functions() " +
-            "WHERE NOT internal AND function_type IN ('macro','table_macro') LIMIT 5000");
-        }
-        if (s.engine === 'clickhouse') {
-          return await q("SELECT database, name, if(engine LIKE '%View','view','table') FROM system.tables " +
-            "WHERE database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT is_temporary LIMIT 5000");
-        }
-        if (s.engine === 'sqlserver') {
-          // information_schema is per-database — this is the session's current
-          // database, same scope as the editor's schema sweep. TOP, not LIMIT.
-          return await q(
-            "SELECT TOP 5000 table_schema, table_name, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END FROM information_schema.tables " +
-            "UNION ALL SELECT TOP 5000 routine_schema, routine_name, LOWER(routine_type) FROM information_schema.routines");
-        }
-        const sql = s.engine === 'postgres'
-          ? "SELECT table_schema, table_name, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') " +
-            "UNION ALL SELECT routine_schema, routine_name, lower(routine_type) FROM information_schema.routines WHERE routine_schema NOT IN ('pg_catalog','information_schema') LIMIT 5000"
-          : "SELECT table_schema, table_name, IF(table_type='VIEW','view','table') FROM information_schema.tables WHERE table_schema NOT IN ('information_schema','performance_schema','mysql','sys') " +
-            "UNION ALL SELECT routine_schema, routine_name, LOWER(routine_type) FROM information_schema.routines WHERE routine_schema NOT IN ('information_schema','performance_schema','mysql','sys') LIMIT 5000";
-        return await q(sql);
-      } catch { return null; }
-    };
-
-    const loadColumns = async (): Promise<QueryResult | null> => {
-      try {
-        if (s.engine === 'sqlite') {
-          const dbs = await sqliteDbs();
-          // table_xinfo, not table_info: table_info omits generated columns,
-          // so they never joined the palette. hidden IN (0,2,3) keeps ordinary
-          // + VIRTUAL/STORED generated columns and drops hidden-1
-          // virtual-table internals (mirrors db/sqlite.rs).
-          const union = (dbs.length > 0 ? dbs : ['main']).map(d =>
-            `SELECT ${lit(d)} AS db, m.name, p.name FROM ${ident(d)}.sqlite_master m ` +
-            `JOIN pragma_table_xinfo(m.name) p ` +
-            `WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' AND p.hidden IN (0,2,3)`).join(' UNION ALL ');
-          return await q(`${union} LIMIT 8000`);
-        }
-        if (s.engine === 'duckdb') {
-          return await q("SELECT database_name || '.' || schema_name, table_name, column_name " +
-            "FROM duckdb_columns() WHERE NOT internal LIMIT 8000");
-        }
-        if (s.engine === 'clickhouse') {
-          return await q("SELECT database, table, name FROM system.columns " +
-            "WHERE database NOT IN ('system','INFORMATION_SCHEMA','information_schema') LIMIT 8000");
-        }
-        if (s.engine === 'sqlserver') {
-          return await q("SELECT TOP 8000 table_schema, table_name, column_name FROM information_schema.columns " +
-            "ORDER BY table_schema, table_name, ordinal_position");
-        }
-        return await q(s.engine === 'postgres'
-          ? "SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name, ordinal_position LIMIT 8000"
-          : "SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY table_schema, table_name, ordinal_position LIMIT 8000");
-      } catch { return null; }
-    };
-
-    loadObjects().then(r => setObjectItems(!r ? [] : r.rows.map(row => {
-      const schema = String(row[0]), name = String(row[1]), kind = String(row[2]);
-      const qualified = `${schema}.${name}`;
-      if (kind === 'table' || kind === 'view') {
         return {
-          id: `obj-${qualified}`, label: name, section: 'table' as const, qualified,
-          hint: `${kind} · ${schema}`, icon: <ObjectKindIcon kind={kind} />,
-          action: () => window.dispatchEvent(new CustomEvent('dbgui:browse-table', { detail: { table: qualified } })),
+          id: `obj-${obj.qualified}-${obj.kind}`, label: obj.name, section: 'table' as const, qualified: obj.qualified,
+          hint: `${obj.kind} · ${obj.schema}`, icon: <ObjectKindIcon kind="routine" routineType={obj.kind} />,
+          action: () => emitAppEvent('dbgui:insert-sql', {
+            sql: obj.kind === 'procedure' ? `CALL ${obj.qualified}();` : `${obj.qualified}()`,
+          }),
         };
-      }
-      return {
-        id: `obj-${qualified}-${kind}`, label: name, section: 'table' as const, qualified,
-        hint: `${kind} · ${schema}`, icon: <ObjectKindIcon kind="routine" routineType={kind} />,
-        action: () => window.dispatchEvent(new CustomEvent('dbgui:insert-sql', {
-          detail: { sql: kind === 'procedure' ? `CALL ${qualified}();` : `${qualified}()` },
-        })),
-      };
-    })));
-
-    loadColumns().then(r => setColumnItems(!r ? [] : r.rows.map(row => {
-      const schema = String(row[0]), table = String(row[1]), col = String(row[2]);
-      const qualified = `${schema}.${table}.${col}`;
-      return {
-        id: `col-${qualified}`, label: col, section: 'column' as const, qualified,
-        hint: `${schema}.${table}`, icon: <ObjectKindIcon kind="column" />,
-        action: () => window.dispatchEvent(new CustomEvent('dbgui:insert-sql', { detail: { sql: qualified } })),
-      };
-    })));
+      }));
+      setColumnItems(catalog.columns.map(col => ({
+        id: `col-${col.qualified}`, label: col.column, section: 'column' as const, qualified: col.qualified,
+        hint: `${col.schema}.${col.table}`, icon: <ObjectKindIcon kind="column" />,
+        action: () => emitAppEvent('dbgui:insert-sql', { sql: col.qualified }),
+      })));
+    });
+    return () => { cancelled = true; };
   }, [paletteOpen, sessions, activeSessionId]);
 
   // Built only while the palette is open: once the object/column lists have
@@ -863,11 +820,10 @@ export default function App() {
         section: 'recent',
         action: async () => {
           try {
-            const f = await invoke<{ text: string; encoding: string; eol: string; mtimeMs: number }>(
-              'sqlfile_open', { path: r.path });
-            window.dispatchEvent(new CustomEvent('dbgui:open-sql-file', {
-              detail: { path: r.path, sql: f.text, encoding: f.encoding, eol: f.eol, mtimeMs: f.mtimeMs },
-            }));
+            const f = await sqlfileOpen(r.path);
+            emitAppEvent('dbgui:open-sql-file', {
+              path: r.path, sql: f.text, encoding: f.encoding, eol: f.eol, mtimeMs: f.mtimeMs,
+            });
           } catch (err) {
             await alertDialog(`Could not open ${r.path}: ${errorDisplay(err)}`);
           }
@@ -918,7 +874,9 @@ export default function App() {
           // dispatches the same event; from the palette there is no caret, so ask.
           const name = await promptDialog('Reveal object in the database tree — name (bare or schema-qualified):');
           if (name?.trim()) {
-            window.dispatchEvent(new CustomEvent('dbgui:reveal-object', { detail: { name: name.trim() } }));
+            window.dispatchEvent(new CustomEvent('dbgui:reveal-object', {
+              detail: { name: name.trim(), sessionId: activeSessionId ?? undefined },
+            }));
           }
         } },
       { id: 'act-zen', label: 'Toggle zen mode', hint: SC.zen, icon: '▣',
@@ -1083,6 +1041,11 @@ export default function App() {
         forgetPrivileges(s.sessionId);
         forgetDuckdbSpatial(s.sessionId);
         forgetFlavor(s.sessionId);
+        forgetPaletteCatalog(s.sessionId);
+        markSessionUnmounted(s.sessionId);
+        if (s.engine === 'postgres') {
+          void import('./components/DataGenPanel').then(m => m.forgetDataGenPgVersion(s.sessionId)).catch(() => {});
+        }
         clearSchemaScan(s.sessionId);
       }
       sessionsRef.current = [];
@@ -1325,6 +1288,11 @@ export default function App() {
       // id): a reconnect re-probes, and dead session ids stop accumulating in
       // the module-level cache.
       forgetFlavor(session.sessionId);
+      forgetPaletteCatalog(session.sessionId);
+      markSessionUnmounted(session.sessionId);
+      if (session.engine === 'postgres') {
+        void import('./components/DataGenPanel').then(m => m.forgetDataGenPgVersion(session.sessionId)).catch(() => {});
+      }
       // If the tree was mid-scan, its status-bar line belongs to this session
       // — no SchemaTree path will clear it once the session is gone.
       clearSchemaScan(session.sessionId);
@@ -1379,31 +1347,37 @@ export default function App() {
    * is exactly what the tab binding needs.
    */
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void getCurrentWebview().onDragDropEvent(async event => {
+    let alive = true;
+    const unlistenPromise = getCurrentWebview().onDragDropEvent(async event => {
+      if (!alive) return;
       if (event.payload.type !== 'drop') return;
       const paths = (event.payload.paths ?? []).filter(p => /\.(sql|txt)$/i.test(p));
       if (!paths.length) return;
       // Several at once is normal when dragging a folder selection.
       for (const path of paths) {
+        if (!alive) return;
         try {
-          const f = await invoke<{ text: string; encoding: string; eol: string; mtimeMs: number }>(
-            'sqlfile_open', { path });
-          window.dispatchEvent(new CustomEvent('dbgui:open-sql-file', {
-            detail: { path, sql: f.text, encoding: f.encoding, eol: f.eol, mtimeMs: f.mtimeMs },
-          }));
+          const f = await sqlfileOpen(path);
+          if (!alive) return;
+          emitAppEvent('dbgui:open-sql-file', {
+            path, sql: f.text, encoding: f.encoding, eol: f.eol, mtimeMs: f.mtimeMs,
+          });
         } catch (err) {
+          if (!alive) return;
           await alertDialog(`Could not open ${path}: ${errorDisplay(err)}`);
         }
       }
-    }).then(fn => { unlisten = fn; });
-    return () => unlisten?.();
+    });
+    return () => {
+      alive = false;
+      void unlistenPromise.then(fn => fn());
+    };
   }, []);
   return (
     <GridSettingsProvider>
     {/* Nothing behind this is usable until the vault is open — the connection
         list is inside it. */}
-    <UnlockGate key={vaultGateKey} onOpened={() => window.dispatchEvent(new CustomEvent('dbgui:connections-changed'))} />
+    <UnlockGate key={vaultGateKey} onOpened={handleUnlockOpened} />
     {/* In-DOM confirm/prompt/alert host — native script dialogs auto-accept
         on WebKitGTK and do not exist on WKWebView (utils/appDialog.ts). */}
     <AppDialogHost />
@@ -1592,31 +1566,32 @@ export default function App() {
                     onClick={() => setReplayMode(s.sessionId, 'replay')}
                   >⏱ Open Replay dashboard</button>
                 )}
-                {/* Object explorer — hidden for Redis (no schema); collapsible */}
-                {!isRedis && !treeCollapsed && (
+                {/* Object explorer — hidden for Redis (no schema); stays mounted
+                    when collapsed (matching Sidebar) so expansion state survives. */}
+                {!isRedis && (
                   <>
-                    <div style={{ width: treeW, minWidth: treeW, display: 'flex' }}>
+                    <div style={{ width: treeW, minWidth: treeW, display: treeCollapsed ? 'none' : 'flex' }}>
                       <SchemaTree
                         session={s}
                         refreshKey={refreshKey}
-                        onInsertText={text => insertTextRef.current?.(text)}
-                        onBrowseTable={(table, kind) =>
-                          window.dispatchEvent(new CustomEvent('dbgui:browse-table', { detail: { table, kind } }))}
-                        onCollapse={() => toggleTree(true)}
+                        onInsertText={handleTreeInsertText}
+                        onBrowseTable={handleTreeBrowseTable}
+                        onCollapse={handleTreeCollapse}
                       />
                     </div>
-                    <div className="h-resizer" onMouseDown={dragTree} title="Drag to resize" />
+                    {!treeCollapsed && <div className="h-resizer" onMouseDown={dragTree} title="Drag to resize" />}
+                    {treeCollapsed && (
+                      <button
+                        className="tree-rail"
+                        title="Show object explorer"
+                        onClick={handleTreeExpand}
+                      >▸</button>
+                    )}
                   </>
-                )}
-                {!isRedis && treeCollapsed && (
-                  <button
-                    className="tree-rail"
-                    title="Show object explorer"
-                    onClick={() => toggleTree(false)}
-                  >▸</button>
                 )}
 
                 <div className="editor-pane">
+                  <ErrorBoundary inline panelTitle={s.connectionName}>
                   {isRedis ? (
                     /* Redis gets its own full-pane browser */
                     <Suspense fallback={null}>
@@ -1639,6 +1614,7 @@ export default function App() {
                       />
                     </div>
                   )}
+                  </ErrorBoundary>
                 </div>
               </div>
             );

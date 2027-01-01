@@ -1,6 +1,6 @@
 import { errorDisplay, isCancelled } from '../utils/appError';
 import { confirmDialog, promptDialog } from '../utils/appDialog';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
@@ -109,7 +109,7 @@ function tagColor(tag: string): string {
 // emoji: emoji render differently per platform/font and carry no brand colour,
 // which made MySQL and PostgreSQL rows hard to tell apart at a glance.
 
-export function Sidebar({ sessions, onNewConnection, onEditConnection, onOpenSession, onOpenMultiExec, onOpenAudit, onOpenCompare, onOpenReplicaSet, activeUtility, onHide, onDisconnect, activeSessionId }: Props) {
+export const Sidebar = memo(function Sidebar({ sessions, onNewConnection, onEditConnection, onOpenSession, onOpenMultiExec, onOpenAudit, onOpenCompare, onOpenReplicaSet, activeUtility, onHide, onDisconnect, activeSessionId }: Props) {
   const [conns, setConns] = useState<ConnState[]>([]);
   // Latest rows for event handlers (dbgui:connect) that run outside render.
   const connsRef = useRef<ConnState[]>([]);
@@ -1140,4 +1140,4 @@ export function Sidebar({ sessions, onNewConnection, onEditConnection, onOpenSes
       )}
     </aside>
   );
-}
+});

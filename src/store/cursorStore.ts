@@ -62,6 +62,13 @@ function subscribeTab(tabId: number | string) {
   return fn;
 }
 
+/** Evict a closed tab's caret entry and subscriber bookkeeping. */
+export function forgetCursor(tabId: number | string): void {
+  positions.delete(tabId);
+  listeners.delete(tabId);
+  subscribeFns.delete(tabId);
+}
+
 /**
  * Live caret position of one tab — re-renders only the subscriber (the
  * status-bar badge), never the workspace.

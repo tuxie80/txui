@@ -82,6 +82,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
+import type { SstLogEvent, LogWatchState } from '../api/tauri';
 import type { ConnectionConfig, QueryResult } from '../types';
 import { usePoll } from '../hooks/usePoll';
 import { errorDisplay } from '../utils/appError';
@@ -98,7 +99,6 @@ import {
 import { setGaleraAdhoc } from '../store/galeraAdhoc';
 import {
   parseSstLogLine, summarizeSstLog,
-  type SstLogSignal, type SstLogSummary,
 } from '../utils/galeraSstLog';
 import { ConnectionsStore } from '../store/connections';
 import { useTabVisible } from '../store/tabVisibility';
@@ -128,27 +128,6 @@ interface Props {
 }
 
 type Probe = 'pending' | 'no' | 'yes';
-
-/** Wire shape of `galera_sst_log_tail`'s Channel — mirrors SstLogEvent in
- *  src-tauri/src/commands/galera.rs. */
-type SstLogEvent =
-  | { type: 'started'; path: string }
-  | { type: 'line'; line: string }
-  | { type: 'note'; message: string }
-  | { type: 'ended'; reason: string };
-
-/** The running log tail: raw recent lines for the mini view, the parsed
- *  signal window (capped — summarizeSstLog re-folds it per line) and the
- *  folded summary the card renders from. */
-interface LogWatchState {
-  path: string | null;
-  signals: SstLogSignal[];
-  summary: SstLogSummary | null;
-  recent: string[];
-  notes: string[];
-  /** Set by the terminal `ended` event or a rejected invoke. */
-  ended: string | null;
-}
 
 /** Cap on retained signals/lines — an SST can print for minutes at 5 lines/s. */
 const LOGWATCH_KEEP = 500;

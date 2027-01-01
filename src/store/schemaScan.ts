@@ -43,10 +43,12 @@ export function getSchemaScan(): SchemaScan | null {
   return current;
 }
 
+function subscribe(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
 /** The status bar subscribes with this; renders nothing while null. */
 export function useSchemaScan(): SchemaScan | null {
-  return useSyncExternalStore(
-    cb => { listeners.add(cb); return () => { listeners.delete(cb); }; },
-    () => current,
-  );
+  return useSyncExternalStore(subscribe, getSchemaScan);
 }

@@ -236,7 +236,7 @@ const GridRow = memo(function GridRow(p: RowProps) {
 
 interface EditingCell { r: number; c: number; value: string; initialText: string; changed: boolean }
 
-export function FastGrid({
+export const FastGrid = memo(function FastGrid({
   columns, rows, sort, onSortCol, onFilterCol, filteredCols, pinnedCols, onLayoutCol,
   meta, pkColumns, pendingKeys, onEdit, onFkClick, onOpenCell, onSelectionChange, onNearBottom, apiRef, rowClass,
 }: Props) {
@@ -1203,4 +1203,4 @@ export function FastGrid({
     )}
     </div>
   );
-}
+});

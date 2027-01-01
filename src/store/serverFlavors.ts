@@ -12,7 +12,7 @@
  *
  * The classification itself is pure and lives in `utils/serverFlavor.ts`.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { QueryResult } from '../types';
 import { detectFlavor, capabilities } from '../utils/serverFlavor';
@@ -21,8 +21,37 @@ import { ConnectionsStore } from './connections';
 
 const cache = new Map<string, ServerFlavor>();
 const inFlight = new Map<string, Promise<ServerFlavor>>();
-const listeners = new Set<() => void>();
-const emit = () => listeners.forEach(fn => fn());
+const epochs = new Map<string, number>();
+let epochSeq = 0;
+const listeners = new Map<string, Set<() => void>>();
+const subscribeFns = new Map<string, (cb: () => void) => () => void>();
+const noopSubscribe = () => () => {};
+
+function emit(sessionId: string) {
+  listeners.get(sessionId)?.forEach(fn => fn());
+}
+
+// Stable per-session subscribe functions: a fresh identity per render would
+// make useSyncExternalStore tear down and re-add the listener every render.
+function subscribeSession(sessionId: string) {
+  let fn = subscribeFns.get(sessionId);
+  if (!fn) {
+    fn = (cb: () => void) => {
+      let set = listeners.get(sessionId);
+      if (!set) { set = new Set(); listeners.set(sessionId, set); }
+      set.add(cb);
+      return () => {
+        set!.delete(cb);
+        if (set!.size === 0) {
+          listeners.delete(sessionId);
+          subscribeFns.delete(sessionId);
+        }
+      };
+    };
+    subscribeFns.set(sessionId, fn);
+  }
+  return fn;
+}
 
 /**
  * Until the probe lands, assume plain MySQL of no known version.
@@ -67,26 +96,29 @@ async function probe(sessionId: string, connectionId?: string): Promise<ServerFl
 
 /** The flavour of this session's server. `UNKNOWN` until the probe returns. */
 export function useServerFlavor(sessionId: string, engine: string, connectionId?: string): ServerFlavor {
-  const [, force] = useState(0);
+  const flavor = useSyncExternalStore(
+    engine === 'mysql' ? subscribeSession(sessionId) : noopSubscribe,
+    () => (engine === 'mysql' ? (cache.get(sessionId) ?? UNKNOWN) : UNKNOWN),
+  );
 
   useEffect(() => {
     // Only the MySQL-protocol engines have a flavour question.
     if (engine !== 'mysql') return;
-    const fn = () => force(n => n + 1);
-    listeners.add(fn);
     if (!cache.has(sessionId) && !inFlight.has(sessionId)) {
+      const epoch = ++epochSeq;
+      epochs.set(sessionId, epoch);
       const p = probe(sessionId, connectionId).then(res => {
+        if (epochs.get(sessionId) !== epoch) return res;
         cache.set(sessionId, res);
         inFlight.delete(sessionId);
-        emit();
+        emit(sessionId);
         return res;
       });
       inFlight.set(sessionId, p);
     }
-    return () => { listeners.delete(fn); };
   }, [sessionId, engine, connectionId]);
 
-  return cache.get(sessionId) ?? UNKNOWN;
+  return flavor;
 }
 
 /** The flavour and what it can do, for callers that want both. */
@@ -99,6 +131,12 @@ export function useServerCapabilities(
 
 /** Drop a session's answer — call on disconnect so a reconnect re-probes. */
 export function forgetFlavor(sessionId: string): void {
+  epochs.delete(sessionId);
   cache.delete(sessionId);
   inFlight.delete(sessionId);
+  const set = listeners.get(sessionId);
+  if (!set || set.size === 0) {
+    listeners.delete(sessionId);
+    subscribeFns.delete(sessionId);
+  }
 }

@@ -29,6 +29,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
+import type { GaleraNodeEvent } from '../api/tauri';
 import { ConnectionsStore } from './connections';
 import { notifyGaleraWatch } from './notify';
 import { setActivity, clearTabActivities } from './tabActivity';
@@ -41,11 +42,7 @@ import {
 
 const STORAGE_KEY = 'dbgui.galeraWatches';
 
-type GaleraNodeEvent =
-  | { type: 'node'; connection_id: string; connection_name: string; ok: boolean;
-      error: string | null; status_rows: [string, string][]; variable_rows: [string, string][];
-      elapsed_ms: number }
-  | { type: 'done'; nodes: number; ok_count: number; total_ms: number };
+export type { GaleraNodeEvent };
 
 interface WatchRuntime {
   state: WatchRoundState;
@@ -271,11 +268,17 @@ export function initGaleraWatches(): void {
   }
 }
 
+function subscribe(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+function getVersion(): number {
+  return version;
+}
+
 /** Live-bound watch list for the panel toggle: re-renders on any change. */
 export function useGaleraWatches(): GaleraWatchConfig[] {
-  useSyncExternalStore(
-    cb => { listeners.add(cb); return () => { listeners.delete(cb); }; },
-    () => version,
-  );
+  useSyncExternalStore(subscribe, getVersion);
   return load();
 }

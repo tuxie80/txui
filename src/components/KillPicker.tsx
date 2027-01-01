@@ -30,14 +30,14 @@
  */
 import { errorDisplay } from '../utils/appError';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { killCandidates, type KillCandidate } from '../api/tauri';
 import type { Session } from '../types';
 import {
   aged, killable, matchProc, mergeRows, noVerdictReason, oneLine, orderProcs, recommend,
   trackHistory,
 } from '../utils/killAnalyze';
 import type {
-  History, KillMode, KillTrigger, ProcInfo, Recommendation, RowState,
+  History, KillMode, KillTrigger, Recommendation, RowState,
 } from '../utils/killAnalyze';
 import { executeKill } from '../utils/killExec';
 import { measureText } from '../utils/measure';
@@ -205,7 +205,7 @@ export function KillPicker({ session, trigger, anchor, onInsertIds, onClose }: P
   const seed = seedProcs(session.sessionId);
   const [rows, setRows] = useState<RowState[]>(
     () => orderProcs(seed).map(p => ({ id: p.id, proc: p, gone: false })));
-  const [procs, setProcs] = useState<ProcInfo[]>(seed);
+  const [procs, setProcs] = useState<KillCandidate[]>(seed);
   /** The first poll of THIS viewing session is authoritative. */
   const firstPollDone = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -267,9 +267,7 @@ export function KillPicker({ session, trigger, anchor, onInsertIds, onClose }: P
     if (inFlight.current) return;
     inFlight.current = true;
     try {
-      const list = await invoke<ProcInfo[]>('kill_candidates', {
-        sessionId: session.sessionId, includeIdle: showIdleRef.current,
-      });
+      const list = await killCandidates(session.sessionId, showIdleRef.current);
       trackHistory(histRef.current, list, Date.now());
       rememberPoll(session.sessionId, list);
       setProcs(list);

@@ -142,17 +142,26 @@ export function discardLegacyVirtualFk(id: string): void {
   persistLegacy();
 }
 
+function subscribe(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+function getSnapshot(): Store {
+  return snapshot;
+}
+
+function getLegacySnapshot(): VirtualFk[] {
+  return legacySnapshot;
+}
+
 export function useVirtualFks(connectionId: string): VirtualFk[] {
-  const store = useSyncExternalStore(
-    cb => { listeners.add(cb); return () => listeners.delete(cb); },
-    () => snapshot);
+  const store = useSyncExternalStore(subscribe, getSnapshot);
   return store[connectionId] ?? EMPTY;
 }
 
 export function useLegacyVirtualFks(): VirtualFk[] {
-  return useSyncExternalStore(
-    cb => { listeners.add(cb); return () => listeners.delete(cb); },
-    () => legacySnapshot);
+  return useSyncExternalStore(subscribe, getLegacySnapshot);
 }
 
 /** A stable empty array — a fresh `[]` each render would loop useSyncExternalStore. */

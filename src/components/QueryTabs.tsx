@@ -4,7 +4,6 @@
  */
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { QueryResult, Session } from '../types';
-import { ResultSetTabs } from './ResultSetTabs';
 import { PanelIcon } from './panelIcons';
 
 // CodeMirror (~260 kB) loads on demand, not at cold start
@@ -28,11 +27,7 @@ const DbaViewsPanel = lazy(() => import('./DbaViewsPanel').then(m => ({ default:
 const TunerPanel = lazy(() => import('./TunerPanel').then(m => ({ default: m.TunerPanel })));
 const RoutinePanel = lazy(() => import('./RoutinePanel').then(m => ({ default: m.RoutinePanel })));
 const TxShellPanel = lazy(() => import('./TxShellPanel').then(m => ({ default: m.TxShellPanel })));
-const SqlOutline = lazy(() => import('./SqlOutline').then(m => ({ default: m.SqlOutline })));
-import {
-  addSnapshot, BACKUP_INTERVAL_MS, BACKUP_KEY, describeAge, parseBackups,
-  serializeBackups, type Snapshot,
-} from '../utils/backups';
+import { describeAge, type Snapshot } from '../utils/backups';
 const FindPanel = lazy(() => import('./FindPanel').then(m => ({ default: m.FindPanel })));
 import type { FindScope } from './FindPanel';
 import type { CompareScope } from './ComparePanel';
@@ -56,19 +51,10 @@ const DocumenterPanel = lazy(() => import('./DocumenterPanel').then(m => ({ defa
 const FleetPanel = lazy(() => import('./FleetPanel').then(m => ({ default: m.FleetPanel })));
 const GaleraClusterPanel = lazy(() => import('./GaleraClusterPanel').then(m => ({ default: m.GaleraClusterPanel })));
 const BufferHistory = lazy(() => import('./BufferHistory').then(m => ({ default: m.BufferHistory })));
-import { snapshot, loadHistory, saveHistory, historyKey } from '../utils/bufferHistory';
-import {
-  toggleBookmark, nextBookmark, prevBookmark, loadBookmarks, saveBookmarks, bookmarkKey,
-} from '../utils/sqlOutline';
-import type { Bookmark } from '../utils/sqlOutline';
-import type { BufferVersion } from '../utils/bufferHistory';
 const ErDiagram = lazy(() => import('./ErDiagram').then(m => ({ default: m.ErDiagram })));
-import { ContextMenu, ContextMenuItem } from './ContextMenu';
-import { MenuSelect } from './MenuSelect';
 import { DbScopeBar } from './DbScopeBar';
 const DataGenPanel = lazy(() => import('./DataGenPanel').then(m => ({ default: m.DataGenPanel })));
 const PlaygroundPanel = lazy(() => import('./PlaygroundPanel').then(m => ({ default: m.PlaygroundPanel })));
-const KillPicker = lazy(() => import('./KillPicker').then(m => ({ default: m.KillPicker })));
 import type { KillContext, StatementRun } from './SqlEditor';
 const CsvImportPanel = lazy(() => import('./CsvImportPanel').then(m => ({ default: m.CsvImportPanel })));
 const SqlScriptPanel = lazy(() => import('./SqlScriptPanel').then(m => ({ default: m.SqlScriptPanel })));
@@ -76,28 +62,15 @@ const SqlQualityPanel = lazy(() => import('./SqlQualityPanel').then(m => ({ defa
 const MigrationPanel = lazy(() => import('./MigrationPanel').then(m => ({ default: m.MigrationPanel })));
 const EnvironmentRefreshPanel = lazy(() => import('./EnvironmentRefreshPanel').then(m => ({ default: m.EnvironmentRefreshPanel })));
 const QueryLabPanel = lazy(() => import('./QueryLabPanel').then(m => ({ default: m.QueryLabPanel })));
-const DataBrowser = lazy(() => import('./DataBrowser').then(m => ({ default: m.DataBrowser })));
 import { SchemaStore } from '../store/schema';
-import { DdlModal } from './DdlModal';
-const AiAssistModal = lazy(() => import('./AiAssistModal').then(m => ({ default: m.AiAssistModal })));
 import type { AiMode } from './AiAssistModal';
-const ExplainView = lazy(() => import('./ExplainView').then(m => ({ default: m.ExplainView })));
-import type { ExplainData } from './ExplainView';
 import { useSchemaCompletions } from '../hooks/useSchemaCompletions';
 import { buildAiSchemaContext } from '../utils/aiSchema';
 import { useResizable } from '../hooks/useResizable';
-import { fmtDuration } from '../utils/fmtDuration';
-import { resultKind, resultSummary, resultWallMs, resultOverheadMs } from '../utils/resultKind';
-import { txReduce, txIsOpen, txIsBusy, txControls } from '../utils/txUi';
 import { engineGapReason } from '../utils/engineGaps';
-import type { TxMode } from '../utils/txUi';
-const WriteConfirm = lazy(() => import('./WriteConfirm').then(m => ({ default: m.WriteConfirm })));
-import type { WriteConfirmRequest } from './WriteConfirm';
 import { stmtRunsToRuns } from '../utils/runMarkers';
-import type { PlanRun } from '../utils/planHistory';
-import type { StmtRunMap } from '../utils/runMarkers';
 import type { AliasDef } from '../utils/aliasExpand';
-import { findVariables, substituteVariables } from '../utils/sqlVars';
+import { substituteVariables } from '../utils/sqlVars';
 import { can } from '../utils/engineCaps';
 import { PLUGIN_MENU } from '../utils/pluginMenu';
 import type { PluginMenuItem } from '../utils/pluginMenu';
@@ -106,219 +79,65 @@ import { OPEN_MIGRATION_EVENT, parseMigrationHandoff } from '../utils/operationH
 import type { MigrationHandoff } from '../utils/operationHandoff';
 import { OPEN_GENERATE_INSTEAD_EVENT, parseGenerateInsteadHandoff } from '../utils/refreshGenerate';
 import type { GenerateInsteadHandoff } from '../utils/refreshGenerate';
-import { errorGuidance } from '../utils/errorActions';
 import { aiHasKey } from '../utils/aiClient';
 import { aiKeyRequired } from '../utils/aiProviders';
-import { alertDialog, confirmDialog } from '../utils/appDialog';
+import { alertDialog } from '../utils/appDialog';
 import { findVirtualTables } from '../utils/sqlContext';
 import { findAliases } from '../utils/sqlAlias';
 import type { DiagContext } from '../utils/sqlDiagnostics';
 import type { VarValue } from '../utils/sqlVars';
 const SavedQueriesPanel = lazy(() => import('./SavedQueriesPanel').then(m => ({ default: m.SavedQueriesPanel })));
-const VariablePrompt = lazy(() => import('./VariablePrompt').then(m => ({ default: m.VariablePrompt })));
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { formatChProgress, type ChProgressEvent } from '../utils/chProgress';
-import { addLog, dropLog, setLogSink, setSessionLabel, useSessionLogCount, useSessionLogNonEmpty } from '../store/logStore';
-import { setCursorPos, useCursorPos } from '../store/cursorStore';
-import { setChProgress, pruneChProgress, useChProgress } from '../store/chProgressStore';
-import { LogView } from './LogView';
+import { type ChProgressEvent } from '../utils/chProgress';
+import { addLog, dropLog, setLogSink, setSessionLabel, useSessionLogNonEmpty } from '../store/logStore';
+import { forgetCursor, setCursorPos } from '../store/cursorStore';
+import { setChProgress, pruneChProgress } from '../store/chProgressStore';
+import { ErrorBoundary } from './ErrorBoundary';
 import { useQueryRunner } from '../hooks/useQueryRunner';
 import { ConnectionsStore } from '../store/connections';
 import type { ConnectionConfig } from '../types';
 import { getPref, PREFS, usePreference } from '../store/preferences';
-import { EngineLogo } from './engineLogos';
-import { PALETTE } from '../utils/palette';
 import { tabStyle } from '../utils/tabStyle';
 import { stopSessionRuns } from '../store/playgroundRuns';
 import { TabVisibleProvider } from '../store/TabVisibleProvider';
 import { forgetKillPickerState } from '../store/killPickerState';
-import { loadBuffers, saveBuffers } from '../utils/bufferStore';
-import {
-  EDITOR_HISTORY_KEY, parseHistoryBlob, serializeHistoryBlob, getStoredHistory, withHistory,
-  type HistoryBlob,
-} from '../utils/editorHistoryStore';
-import {
-  dirName, diskState, isDirty, parseRecent, pushRecent, RECENT_KEY, tabLabelFor,
-  type Eol, type FileBinding,
-} from '../utils/sqlFile';
+import { loadBuffers } from '../utils/bufferStore';
+import { getStoredHistory } from '../utils/editorHistoryStore';
+import { dirName, tabLabelFor, type Eol } from '../utils/sqlFile';
 import type { StoredBuffer, StoredEditorState } from '../utils/bufferStore';
 import * as tabModel from '../utils/tabModel';
 import {
   clearSessionActivities, clearTabActivities, getActivities,
   panelTabKey, sqlTabKey, useActivityVersion } from '../store/tabActivity';
 import type { TabActivity } from '../store/tabActivity';
-import { CloseTabConfirm } from './CloseTabConfirm';
-import { save as saveDialog } from '@tauri-apps/plugin-dialog';
-const ScriptErrorPrompt = lazy(() => import('./ScriptErrorPrompt').then(m => ({ default: m.ScriptErrorPrompt })));
-import {
-  scriptResultTabs } from '../utils/scriptRun';
-import type { ScriptErrorChoice } from '../utils/scriptRun';
 import { shortcuts } from '../utils/platform';
 import { explainVerdict } from '../utils/explainable';
-import type { PreflightReport } from '../utils/preflight';
-const ScriptPreflight = lazy(() => import('./ScriptPreflight').then(m => ({ default: m.ScriptPreflight })));
-const GraphicsView = lazy(() => import('./GraphicsView').then(m => ({ default: m.GraphicsView })));
-import { mappableResult } from '../utils/geoDetect';
 import type { FastGridApi } from './FastGrid';
 import { useSessionPrivileges } from '../store/sessionPrivileges';
-import { useDuckdbSpatial, enableDuckdbSpatial } from '../store/duckdbSpatial';
+import { useDuckdbSpatial } from '../store/duckdbSpatial';
 import { privilegeTip } from '../utils/privileges';
 import type { Capability } from '../utils/privileges';
+import type {
+  AiModalState, DiagCounts, PeekDdlState, PreflightState, QueryTab,
+  RunMenuState, ScriptErrorChoice, ScriptErrorRequest, TabMenuState,
+  VarPromptState, WriteAskState,
+} from './queryTabs/types';
+import { useTransactionState } from './queryTabs/useTransactionState';
+import { useSqlFileSync } from './queryTabs/useSqlFileSync';
+import { useBufferLifecycle } from './queryTabs/useBufferLifecycle';
+import { EditorToolbar } from './queryTabs/EditorToolbar';
+import {
+  OutlineWithCaret, QueryErrorBanner, QueryStatusBar, ResultPane,
+} from './queryTabs/ResultPane';
+import { TabModals } from './queryTabs/TabModals';
+
+export type {
+  QueryTab, ScriptErrorChoice, ScriptErrorRequest, ScriptLine,
+} from './queryTabs/types';
 
 /** Shortcut labels for this platform — see utils/platform. */
 const SC = shortcuts();
-
-export interface ScriptLine {
-  text: string;
-  status: 'pending' | 'running' | 'ok' | 'error' | 'skipped';
-  ms?: number;
-  /** Wall-clock start (epoch ms) — the gutter marker's hover tooltip. */
-  startedAt?: number;
-  rows?: number | null;        // rows returned or affected
-  error?: string;
-  /** Kept per statement so EVERY row set gets its own Result tab, not just the
-   *  last. Rows are capped at SCRIPT_KEEP_ROWS (memory across N statements). */
-  result?: QueryResult;
-  /** "Run script — no result tabs" dropped this statement's row set on
-   *  purpose — the overview says so where the Result N link would be. */
-  discarded?: boolean;
-}
-
-/** What the user picked when a script statement failed. */
-// Defined in utils/scriptRun alongside the rules that consume it; re-exported
-// here because ScriptErrorPrompt has always imported it from this module.
-export type { ScriptErrorChoice } from '../utils/scriptRun';
-
-/** A paused script run waiting on that decision. */
-export interface ScriptErrorRequest {
-  /** Tab that paused on this script error, so closing/cancelling it stops cleanly. */
-  tabId?: number;
-  /** 1-based index of the statement that failed. */
-  stmtNo: number;
-  total: number;
-  sql: string;
-  error: string;
-  /** A transaction was open when it failed — so "ignore" has consequences. */
-  inTransaction?: boolean;
-  /** The statement was savepointed, so ignoring it is actually safe. */
-  savepointed?: boolean;
-  resolve: (choice: ScriptErrorChoice) => void;
-}
-
-/**
- * Turn the editor's line/column into a document offset.
- *
- * The editor reports a caret position for the status bar, and the outline needs
- * an offset to say which statement it sits in. Counting is cheaper than asking
- * the editor for a second representation of the same thing.
- */
-function caretOffset(
-  doc: string, cur: { line: number; col: number } | null,
-): number | undefined {
-  if (!cur) return undefined;
-  let offset = 0;
-  let line = 1;
-  while (line < cur.line && offset < doc.length) {
-    const nl = doc.indexOf('\n', offset);
-    if (nl === -1) break;
-    offset = nl + 1;
-    line++;
-  }
-  return Math.min(doc.length, offset + Math.max(0, cur.col - 1));
-}
-
-export interface QueryTab {
-  /** Pinned tabs sort to the front and cannot be dragged out of place. */
-  pinned?: boolean;
-  /** Where this buffer came from, when it came from a file. See utils/sqlFile. */
-  file?: FileBinding;
-  /** Buffer differs from disk — computed on the 250 ms sql-sync tick (and on
-   *  save/reload), never by comparing whole buffers per tab per render. */
-  dirty?: boolean;
-  /**
-   * Document read-only, distinct from a read-only *connection*.
-   *
-   * Opening production DDL to read it, and being unable to fat-finger it, is
-   * its own want — and it is a property of this buffer, not of the server.
-   */
-  readOnly?: boolean;
-  id: number;
-  label: string;
-  color?: string;
-  /** what this tab is running right now (for the close-guard window) */
-  runningSql?: string;
-  runStartedAt?: number;
-  /**
-   * Set on a PLUGIN tab (Processes, Playground, …). Plugin panels are ordinary
-   * tabs — they sit in the tab bar, switch, rename, colour and close like any
-   * other, and "+" keeps making new SQL tabs while they stay open. They used to
-   * be modal overlays that swallowed the whole workspace.
-   */
-  panel?: string;
-  /**
-   * Stable per-buffer id, minted once and carried across restarts (persisted by
-   * utils/bufferStore). Unlike `id` — a per-launch counter — this survives a
-   * quit, so it is the key the persisted undo history (utils/editorHistoryStore)
-   * hangs a buffer's data off.
-   */
-  bid: string;
-  sql: string;
-  result: QueryResult | null;
-  /** the statement that produced `result` (write-feedback wording needs it) */
-  resultSql: string | null;
-  /** Exact buffer statement whose wall time accompanies `result`. */
-  resultStmtIdx?: number;
-  scriptResults: ScriptLine[] | null;   // multi-statement run: one line per statement
-  /**
-   * The BUFFER statement index the last script run started at — 0 for a
-   * whole-buffer run, K for a run over a selection beginning at statement K.
-   * The gutter binds markers by absolute statement index, so the run's lines
-   * are shifted by this (utils/runMarkers.scriptLinesToRuns).
-   */
-  scriptBase: number;
-  /**
-   * Accumulated per-statement run outcomes for the gutter (statement index →
-   * status+ms). A single ⌘↵ run updates only its own entry — other statements'
-   * chips persist; a script run replaces the whole map (and drives the gutter
-   * from scriptResults while it exists). The index is resolved at run time;
-   * nothing here is derived from the live buffer. The editor clears markers on
-   * substantive edits; token-preserving whitespace edits retain them.
-   */
-  stmtRuns: StmtRunMap;
-  /**
-   * Auto-EXPLAIN plans fetched in the background for slow statements
-   * (statement index → plan). Lives on the tab so it survives gutter repaints;
-   * cleared whole on any buffer edit, consistent with the run markers it is
-   * keyed alongside — a plan for edited-away text is a plan for a statement
-   * that no longer exists.
-   */
-  autoPlans: Record<number, ExplainData>;
-  /**
-   * This tab's plan history (utils/planHistory PlanRun), fed by every EXPLAIN
-   * opened in the tab — manual runs and opened auto-EXPLAINs alike. In-memory
-   * only, per tab: comparing a plan against another SESSION's run of "the same"
-   * query would be comparing two servers' data.
-   */
-  planRuns: PlanRun[];
-  /** Which script result is in front full-area — a LINE index into
-   *  scriptResults (utils/scriptRun.scriptResultTabs maps tabs to lines);
-   *  null = no single result picked (the Log carries the per-statement lines). */
-  scriptResultView?: number | null;
-  explain: ExplainData | null;
-  browsers: string[];                   // open table browsers (Result 1..N)
-  activeBrowser: number;                // index into browsers when view === 'browser'
-  browserGraphics: boolean;             // Graphics over the active table browser
-  view: 'grid' | 'plan' | 'browser' | 'log' | 'map'; // ADS-style result-area tabs
-  error: string | null;
-  /** Executed statement and its buffer offset, for statement-relative error positions. */
-  errorLocation?: { sql: string; from: number } | null;
-  running: boolean;
-  autoLimited: number | null;           // default LIMIT that was auto-appended
-  prodCap: number | null;               // prod row cap that replaced the default LIMIT
-}
-
-const LIMIT_CHOICES = [100, 1000, 10000, 0]; // 0 = no limit
 
 /**
  * The privilege each plugin needs from the *connected role*, where it needs
@@ -400,165 +219,6 @@ const PANEL_PRIVILEGE: Record<string, Capability | undefined> = {
   tuner:       'stats-views',
   users:       'user-admin',
 };
-
-/**
- * The result-area tab strip: Grid, per-statement script results, the
- * execution plan, Graphics, browser results and the Log (WP-16 16.1 — a pure
- * move out of the QueryTabs return). All state changes go through the host's
- * patchTab/setTabs, exactly as before.
- */
-function ResultTabBar({ tab, sid, patchTab, setTabs }: {
-  tab: QueryTab;
-  sid: string;
-  patchTab: (id: number, patch: Partial<QueryTab>) => void;
-  setTabs: React.Dispatch<React.SetStateAction<QueryTab[]>>;
-}) {
-  return (
-    <div className="rtab-bar">
-      <button
-        className={`rtab ${tab.view === 'grid' && tab.scriptResultView == null ? 'active' : ''}`}
-        disabled={!tab.result}
-        onClick={() => patchTab(tab.id, { view: 'grid', scriptResultView: null })}
-      >Grid</button>
-      {/* One Result tab per row-producing statement of a script run
-          (utils/scriptRun.scriptResultTabs); row-less statements
-          (writes, DDL, ANALYZE) keep their feedback line in the Log
-          and never become tabs. */}
-      {scriptResultTabs(tab.scriptResults ?? []).map((lineIdx, k) => {
-        const line = tab.scriptResults?.[lineIdx];
-        if (!line?.result) return null;
-        return (
-          <span key={lineIdx}
-            className={`rtab rtab-result ${tab.view === 'grid' && tab.scriptResultView === lineIdx ? 'active' : ''}`}
-            title={line.text.replace(/\s+/g, ' ').slice(0, 200)}
-            onClick={() => patchTab(tab.id, { view: 'grid', scriptResultView: lineIdx })}>
-            ▦ Result {k + 1}
-            <span className="rtab-close" title="Close result"
-              onClick={e => {
-                e.stopPropagation();
-                setTabs(prev => prev.map(t => {
-                  if (t.id !== tab.id || !t.scriptResults) return t;
-                  return {
-                    ...t,
-                    scriptResults: t.scriptResults.map((l, i) =>
-                      i === lineIdx ? { ...l, result: undefined } : l),
-                    scriptResultView: t.scriptResultView === lineIdx ? null : t.scriptResultView,
-                  };
-                }));
-              }}>×</span>
-          </span>
-        );
-      })}
-      {tab.explain && (
-        <span
-          className={`rtab rtab-result ${tab.view === 'plan' ? 'active' : ''}`}
-          onClick={() => patchTab(tab.id, { view: 'plan' })}
-        >Execution Plan
-          <span className="rtab-close" title="Close plan"
-            onClick={e => {
-              e.stopPropagation();
-              setTabs(prev => prev.map(t => {
-                if (t.id !== tab.id) return t;
-                // Closing the plan you're looking at drops you back
-                // on the grid when there is one, else the Log.
-                const view = t.view === 'plan'
-                  ? (t.result || t.scriptResultView != null ? 'grid' : 'log')
-                  : t.view;
-                return { ...t, explain: null, view };
-              }));
-            }}>×</span>
-        </span>
-      )}
-      {/* Graphics belongs to the active result. A table browser keeps its own
-          rows in DataBrowser; never substitute the last SQL result for them. */}
-      {(tab.view === 'browser' ? tab.browsers.length > 0 : !!tab.result && tab.result.rows.length > 0) && (
-        <button
-          className={`rtab ${tab.view === 'map' || (tab.view === 'browser' && tab.browserGraphics) ? 'active' : ''}`}
-          data-tip="Visualise this result — a map (coordinates) or a chart"
-          onClick={() => patchTab(tab.id, tab.view === 'browser' ? { browserGraphics: true } : { view: 'map' })}
-        >📈 Graphics</button>
-      )}
-      {tab.browsers.map((bt, bi) => (
-        <span key={bt} className={`rtab rtab-result ${tab.view === 'browser' && tab.activeBrowser === bi ? 'active' : ''}`}
-          title={bt}
-          onClick={() => patchTab(tab.id, { view: 'browser', activeBrowser: bi, browserGraphics: false })}>
-          ▦ Result {bi + 1}
-          <span className="rtab-close" title="Close result"
-            onClick={e => {
-              e.stopPropagation();
-              setTabs(prev => prev.map(t => {
-                if (t.id !== tab.id) return t;
-                const browsers = t.browsers.filter((_, i) => i !== bi);
-                const activeBrowser = Math.max(0, Math.min(t.activeBrowser, browsers.length - 1));
-                return { ...t, browsers, activeBrowser, view: browsers.length ? t.view : 'grid' };
-              }));
-            }}>×</span>
-        </span>
-      ))}
-      <button
-        className={`rtab ${tab.view === 'log' ? 'active' : ''}`}
-        title="Session execution log (bound to this query tab session)"
-        onClick={() => patchTab(tab.id, { view: 'log' })}
-      >📓 Log<LogCount sid={sid} /></button>
-    </div>
-  );
-}
-
-/** Live count badge for the 📓 Log result tab — its own component so the log
- *  subscription re-renders this span, never the whole QueryTabs tree. */
-const LogCount = memo(function LogCount({ sid }: { sid: string }) {
-  const n = useSessionLogCount(sid);
-  return n ? <> ({n})</> : null;
-});
-
-/** Live Ln/Col badge for the status bar — subscribes to the cursor store so a
- *  caret move re-renders this span, never the whole QueryTabs tree (the
- *  LogCount pattern; the position used to be a useState on the root). */
-const CursorBadge = memo(function CursorBadge({ tabId }: { tabId: number }) {
-  const cursor = useCursorPos(tabId);
-  if (!cursor) return null;
-  return (
-    <span
-      className="qsb-cursor qsb-click"
-      title={`Go to line   ${SC.gotoLine}`}
-      onClick={() => window.dispatchEvent(new CustomEvent('dbgui:goto-line-dialog'))}
-    >
-      Ln {cursor.line}, Col {cursor.col}
-      {cursor.selLen > 0 && ` · ${cursor.selLen} sel`}
-      {cursor.carets > 1 && ` · ${cursor.carets} carets`}
-    </span>
-  );
-});
-
-/** The outline's caret tracking subscribes to the cursor store itself, so
- *  caret moves re-render this leaf while the outline is open. */
-const OutlineWithCaret = memo(function OutlineWithCaret({ tabId, sql, bookmarks, onGoto, onClose }: {
-  tabId: number;
-  sql: string;
-  bookmarks: number[];
-  onGoto: (from: number, to: number) => void;
-  onClose: () => void;
-}) {
-  const cursor = useCursorPos(tabId);
-  return <SqlOutline sql={sql} caret={caretOffset(sql, cursor)} bookmarks={bookmarks} onGoto={onGoto} onClose={onClose} />;
-});
-
-/** Live ClickHouse read progress next to Cancel — subscribes to the
- *  ch-progress store so the backend's 200 ms samples re-render this span,
- *  never the workspace (same pattern as CursorBadge). */
-const ChProgressBadge = memo(function ChProgressBadge({ tabId }: { tabId: number }) {
-  const p = useChProgress(tabId);
-  if (!p) return null;
-  return (
-    <span
-      className="ch-progress"
-      style={{ marginRight: 8, fontVariantNumeric: 'tabular-nums', opacity: 0.85, fontSize: '0.85em' }}
-      title="ClickHouse live query progress — rows and bytes read (percent when the total is known)"
-    >
-      {formatChProgress(p)}
-    </span>
-  );
-});
 
 /**
  * Plugin panels, as tabs: label shown in the tab bar. The icon is derived
@@ -947,37 +607,13 @@ interface Props {
   insertTextRef?: React.MutableRefObject<((text: string) => void) | null>;
 }
 
-export function QueryTabs({
+export const QueryTabs = memo(function QueryTabs({
   session, openSessions, isActive, externalMigrationHandoff, insertTextRef,
 }: Props) {
   // Restore whatever you were writing last time on this connection (utils/bufferStore).
   // One read, used by both initialisers below (it was parsed twice).
   const restoredRef = useRef<StoredBuffer[] | null>(null);
   if (restoredRef.current === null) restoredRef.current = loadBuffers(session.connectionId);
-
-  // Persistent undo history (Editor §5.2). The blob (bufferId → serialized
-  // CodeMirror history) lives in the connection's own instance directory. The
-  // load is fired here, at the earliest point, so it races ahead of the *lazy*
-  // SqlEditor chunk and is usually resident by the time an editor mounts; a tab
-  // that mounts first simply opens with an empty undo stack — the safe default.
-  const undoHistRef = useRef<HistoryBlob>({});
-  const undoLoadStartedRef = useRef(false);
-  // Bumped once when the blob lands, purely to re-render so each tab's
-  // `initialHistory` prop re-reads the ref before its (lazy) editor mounts.
-  const [undoTick, setUndoTick] = useState(0);
-  void undoTick;
-  if (!undoLoadStartedRef.current) {
-    undoLoadStartedRef.current = true;
-    void invoke<string | null>('instance_data_get', {
-      connectionId: session.connectionId, key: EDITOR_HISTORY_KEY,
-    })
-      // Anything captured this session wins over the disk copy it came from.
-      .then(raw => {
-        undoHistRef.current = { ...parseHistoryBlob(raw), ...undoHistRef.current };
-        setUndoTick(n => n + 1);
-      })
-      .catch(() => {});
-  }
 
   const editorStatesRef = useRef(new Map<string, StoredEditorState>());
   const restoredPanelIds = useRef(new Set<number>());
@@ -1016,6 +652,7 @@ export function QueryTabs({
   });
   const activeIdRef = useRef(activeId);
   useEffect(() => { activeIdRef.current = activeId; }, [activeId]);
+  const activeTab = tabs.find(t => t.id === activeId) ?? tabs[0];
   const idForPanel = useCallback((panel: string) => {
     let id = panelIds.current.get(panel);
     if (id === undefined) { id = nextTabId(); panelIds.current.set(panel, id); }
@@ -1040,79 +677,49 @@ export function QueryTabs({
       });
       if (nextActive !== undefined) { activeIdRef.current = nextActive; setActiveId(nextActive); }
     }, []);
-  // Manual transaction (autocommit off) — per session, held server-side.
-  // UI state machine in utils/txUi (auto | pending | open) mirrors the backend:
-  // end_transaction removes the held conn from the map BEFORE running COMMIT/
-  // ROLLBACK, so any settled end — ok or failed — means back to autocommit.
-  const [txMode, setTxModeState] = useState<TxMode>('auto');
-  const txModeRef = useRef<TxMode>('auto');
-  const txOpen = txIsOpen(txMode);
-  const txOpenRef = useRef(txOpen);
-  useEffect(() => { txOpenRef.current = txOpen; }, [txOpen]);
-  const setTxMode = useCallback((m: TxMode) => {
-    txModeRef.current = m;
-    txOpenRef.current = txIsOpen(m);
-    setTxModeState(m);
-  }, []);
-  const txBusy = txIsBusy(txMode);
-  const beginTx = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
-    const next = txReduce(txModeRef.current, 'begin');
-    if (next === txModeRef.current) {
-      const open = txIsOpen(txModeRef.current);
-      return open ? { ok: true } : { ok: false, error: 'transaction transition already in progress' };
-    }
-    setTxMode(next);
-    try {
-      await invoke('begin_transaction', { sessionId: session.sessionId });
-      setTxMode(txReduce(txModeRef.current, 'begin-ok'));
-      addLog(session.sessionId, { level: 'info', action: 'TX',
-        detail: 'BEGIN — manual transaction opened', line: 'BEGIN' });
-      return { ok: true };
-    } catch (e) {
-      const errMsg = errorDisplay(e);
-      setTxMode(txReduce(txModeRef.current, 'begin-fail')); // stay AUTO, show the error
-      addLog(session.sessionId, { level: 'err', action: 'TX', detail: errMsg,
-        line: `! ${errMsg.replace(/\s+/g, ' ').trim()}` });
-      return { ok: false, error: errMsg };
-    }
-  }, [session.sessionId, setTxMode]);
-  /**
-   * The server's own `@@autocommit`, shown beside the buttons.
-   *
-   * Kept separate from the app's model on purpose. `SET autocommit = 0` typed
-   * into the editor changes ONE pooled connection out of several and nothing
-   * else — without this readout that looks like it worked, and the first thing
-   * the user learns otherwise is that their COMMIT settled nothing.
-   * `null` = the engine has no such setting (PostgreSQL) or it is unknown yet.
-   */
-  const [serverAutocommit, setServerAutocommit] = useState<boolean | null>(null);
 
-  const endTx = useCallback(async (
-    cmd: 'commit_transaction' | 'rollback_transaction',
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const next = txReduce(txModeRef.current, 'end');
-    if (next === txModeRef.current) {
-      const closed = !txIsOpen(txModeRef.current) && !txIsBusy(txModeRef.current);
-      return closed ? { ok: true } : { ok: false, error: 'transaction transition already in progress' };
-    }
-    setTxMode(next);
-    try {
-      await invoke(cmd, { sessionId: session.sessionId });
-      addLog(session.sessionId, { level: 'ok', action: 'TX',
-        detail: cmd === 'commit_transaction' ? 'COMMIT' : 'ROLLBACK',
-        line: cmd === 'commit_transaction' ? 'COMMIT' : 'ROLLBACK' });
-      return { ok: true };
-    } catch (e) {
-      const errMsg = errorDisplay(e);
-      addLog(session.sessionId, { level: 'err', action: 'TX', detail: errMsg,
-        line: `! ${errMsg.replace(/\s+/g, ' ').trim()}` });
-      return { ok: false, error: errMsg };
-    } finally {
-      // Backend dropped the held conn either way (failed COMMIT rolls back on
-      // drop) — autocommit is the truth again.
-      setTxMode(txReduce(txModeRef.current, 'end-done'));
-    }
-  }, [session.sessionId, setTxMode]);
+  /**
+   * a per-render helper would be rebuilt on every render, so anything that
+   * depends on it is rebuilt too — and a focus listener that re-subscribes
+   * every render is a listener that misses events. `setTabs` is stable, so
+   * this equivalent has no dependencies.
+   */
+  const patchTab = useCallback((id: number, patch: Partial<QueryTab>) => {
+    const clean = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined)) as Partial<QueryTab>;
+    if ('error' in clean && !('errorLocation' in clean)) clean.errorLocation = null;
+    setTabs(prev => {
+      const next = prev.map(t => (t.id === id ? { ...t, ...clean } : t));
+      tabsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  // Full connection config (log_dir, prod hard-limit flags, autocommit) — fetched once.
+  const [connCfg, setConnCfg] = useState<ConnectionConfig | null>(null);
+  const manualCommit = connCfg?.autocommit === false;
+
+  const {
+    sqlRefs, undoHistRef, rememberEditorState, rememberHistory,
+    marksFor, historyOpen, setHistoryOpen, historyRef, recordVersion,
+    handleSqlChange, flushSql, liveSql,
+  } = useBufferLifecycle({
+    session, isActive: !!isActive, tabs, activeId, activeTabId: activeTab?.id,
+    tabsRef, activeIdRef, editorStatesRef, setTabs,
+  });
+
+  const {
+    snapshots, recoverOpen, recoverNow, openRecover, setRecoverOpen,
+    encodings, saveActiveRef, rememberRecentRef, reopenWithEncoding,
+  } = useSqlFileSync({ session, tabsRef, activeIdRef, sqlRefs, patchTab });
+
+  const {
+    txOpen, txOpenRef, txBusy, serverAutocommit, txCtl, beginTx, endTx,
+  } = useTransactionState({
+    sessionId: session.sessionId,
+    engine: session.engine,
+    manualCommit,
+  });
 
 
   // ── `kill …` / `killall` popup ────────────────────────────────────────────
@@ -1144,9 +751,9 @@ export function QueryTabs({
   // so approving a modal after switching tabs (⌘T) can't retarget the write.
   // `from` is the statement's buffer offset — the gutter marker needs it after
   // the modal round-trip exactly as an immediate run does.
-  const [writeAsk, setWriteAsk] = useState<(WriteConfirmRequest & { tabId: number; from?: number; noResults?: boolean }) | null>(null);
+  const [writeAsk, setWriteAsk] = useState<WriteAskState | null>(null);
   /** A script held at the gate: the verdict, and the SQL to run if approved. */
-  const [preflight, setPreflight] = useState<{ report: PreflightReport; sql: string; tabId: number; from?: number; noResults?: boolean } | null>(null);
+  const [preflight, setPreflight] = useState<PreflightState | null>(null);
   // A mid-script failure parks here until the user answers; `resolve` is the
   // executeSql loop waiting on the promise. Tracked in a ref and tied to its
   // tabId so closing/cancelling the tab, unmounting the session, or a second
@@ -1181,11 +788,11 @@ export function QueryTabs({
     setScriptAskState(entry);
     if (prev) prev.resolve('stop');
   }, []);
-  const [varPrompt, setVarPrompt] = useState<{ vars: string[]; sql: string; tabId: number; from?: number; noResults?: boolean } | null>(null);
+  const [varPrompt, setVarPrompt] = useState<VarPromptState | null>(null);
   // Quick Definition: peek an object's DDL inline (⌘Y from the editor).
-  const [peekDdl, setPeekDdl] = useState<{ title: string; sql: string } | null>(null);
+  const [peekDdl, setPeekDdl] = useState<PeekDdlState | null>(null);
   // AI assistant modal (⌘I generate / explain / fix).
-  const [aiModal, setAiModal] = useState<{ mode: AiMode; sql?: string; error?: string } | null>(null);
+  const [aiModal, setAiModal] = useState<AiModalState | null>(null);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -1223,9 +830,9 @@ export function QueryTabs({
   // MySQL optimizer-trace viewer (pretty-printed JSON).
   const [traceJson, setTraceJson] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<number | null>(null);
-  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; id: number } | null>(null);
+  const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null);
   /** The Run button's caret menu (Run script — no result tabs). */
-  const [runMenu, setRunMenu] = useState<{ x: number; y: number; tabId: number } | null>(null);
+  const [runMenu, setRunMenu] = useState<RunMenuState | null>(null);
   // Reflected on the toolbar's wrap button; the editor owns the actual state
   // and broadcasts a prefs-changed event when it flips.
   const [editorWrap] = usePreference(PREFS.editorWrap);
@@ -1288,16 +895,6 @@ export function QueryTabs({
     });
   }, []);
 
-  // ── Timed backups ───────────────────────────────────────────────────────
-  //
-  // `bufferStore` keeps the *current* text, which covers "the app closed".
-  // This covers "I deleted three hundred lines and saved twenty minutes ago",
-  // for which only an older copy helps. Written to the connection's own
-  // instance directory, so snapshots belong to the server they were taken
-  // against.
-  const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
-  const [recoverOpen, setRecoverOpen] = useState(false);
-
   // ── Plugin menu bar ──────────────────────────────────────────────────────
   //
   // The dropdowns at the right end of the tab bar (Activity, Insights, Server,
@@ -1335,74 +932,6 @@ export function QueryTabs({
       : { id, left: r.left, top: r.bottom + 2 });
   };
 
-  useEffect(() => {
-    let gone = false;
-    invoke<string | null>('instance_data_get', {
-      connectionId: session.connectionId, key: BACKUP_KEY,
-    })
-      .then(t => { if (!gone) setSnapshots(parseBackups(t)); })
-      .catch(() => {});
-    return () => { gone = true; };
-  }, [session.connectionId]);
-
-  useEffect(() => {
-    const tick = () => {
-      setSnapshots(prev => {
-        let next = prev;
-        for (const t of tabsRef.current) {
-          if (t.panel) continue;
-          const text = sqlRefs.current.get(t.id) ?? t.sql ?? '';
-          next = addSnapshot(next, {
-            label: t.label,
-            ...(t.file ? { path: t.file.path } : {}),
-            at: Date.now(),
-            text,
-          });
-        }
-        if (next !== prev) {
-          // Scratch keeps its snapshots in memory only — the instance file
-          // would be keyed to a one-off UUID nobody can ever read back.
-          if (session.scratch) return next;
-          // An empty list is a cleared blob — remove the file rather than
-          // persisting `{"snapshots":[]}`.
-          void (next.length === 0
-            ? invoke('instance_data_remove', {
-                connectionId: session.connectionId,
-                key: BACKUP_KEY,
-              })
-            : invoke('instance_data_set', {
-                connectionId: session.connectionId,
-                key: BACKUP_KEY,
-                value: serializeBackups(next),
-              })
-          ).catch(() => {});   // a failed backup must never interrupt editing
-        }
-        return next;
-      });
-    };
-    const id = window.setInterval(tick, BACKUP_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, [session.connectionId, session.scratch]);
-
-  // ── Files ───────────────────────────────────────────────────────────────
-
-  /**
-   * a per-render helper would be rebuilt on every render, so anything that
-   * depends on it is rebuilt too — and a focus listener that re-subscribes
-   * every render is a listener that misses events. `setTabs` is stable, so
-   * this equivalent has no dependencies.
-   */
-  const patchTab = useCallback((id: number, patch: Partial<QueryTab>) => {
-    const clean = Object.fromEntries(
-      Object.entries(patch).filter(([, v]) => v !== undefined)) as Partial<QueryTab>;
-    if ('error' in clean && !('errorLocation' in clean)) clean.errorLocation = null;
-    setTabs(prev => {
-      const next = prev.map(t => (t.id === id ? { ...t, ...clean } : t));
-      tabsRef.current = next;
-      return next;
-    });
-  }, []);
-
   /**
    * Open a plugin panel, or focus the tab that already holds it — the
    * "open-or-focus dance" the schema tree's edit-X events all share (WP-16
@@ -1414,194 +943,6 @@ export function QueryTabs({
     if (existing) setActiveId(existing.id);
     else togglePanelRef.current?.(panel);
   }, []);
-
-  const rememberRecent = useCallback((path: string) => {
-    try {
-      const next = pushRecent(parseRecent(localStorage.getItem(RECENT_KEY)), path);
-      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-      window.dispatchEvent(new CustomEvent('dbgui:recent-files-changed'));
-    } catch { /* quota — the list is a convenience, not state */ }
-  }, []);
-
-  /**
-   * Save the active tab. `forceDialog` is Save As.
-   *
-   * Two guards worth their weight: a bound path is written in place, which is
-   * the whole point of keeping it; and before overwriting we re-stat, so a
-   * file edited outside the app is not silently clobbered by a buffer that
-   * predates the change.
-   */
-  const saveActive = useCallback(async (forceDialog: boolean) => {
-    const id = activeIdRef.current;
-    if (id === null) return;          // no tabs open — nothing to save
-    const tab = tabsRef.current.find(t => t.id === id);
-    if (!tab || tab.panel) return;   // a plugin tab has no document
-    const text = sqlRefs.current.get(id) ?? tab.sql ?? '';
-    let file = tab.file;
-
-    if (file && !forceDialog) {
-      try {
-        const stat = await invoke<{ mtimeMs: number } | null>('sqlfile_stat', { path: file.path });
-        const state = diskState(file, stat ? { mtimeMs: stat.mtimeMs } : null);
-        if (state === 'changed' && !await confirmDialog(
-          `${file.path}\n\nhas changed on disk since you opened it.\n\nOverwrite it with what is in the editor?`)) {
-          return;
-        }
-      } catch { /* unreadable — let the write report the real reason */ }
-    }
-
-    if (!file || forceDialog) {
-      const picked = await saveDialog({
-        defaultPath: file?.path ?? `${tab.label || 'query'}.sql`,
-        filters: [{ name: 'SQL', extensions: ['sql', 'txt'] }],
-      });
-      if (typeof picked !== 'string') return;      // cancelled
-      file = {
-        path: picked,
-        encoding: file?.encoding ?? 'UTF-8',
-        eol: file?.eol ?? 'lf',
-        mtimeMs: 0,
-        savedText: '',
-      };
-    }
-
-    try {
-      // The mtime we loaded/last saved at rides along: the backend refuses
-      // when the file is newer on disk (an external edit), and we ask before
-      // overwriting instead of silently clobbering it (WP-13 13.1).
-      let stat: { mtimeMs: number };
-      try {
-        stat = await invoke<{ mtimeMs: number }>('sqlfile_save', {
-          path: file.path, text, encoding: file.encoding, eol: file.eol,
-          expectedMtimeMs: file.mtimeMs || null,
-        });
-      } catch (err) {
-        if (!String(errorDisplay(err)).includes('changed on disk')) throw err;
-        const overwrite = await confirmDialog(
-          `${file.path} changed on disk since it was loaded — someone else edited it.\n\nOverwrite their changes?`,
-          { danger: true, okLabel: 'Overwrite' });
-        if (!overwrite) return;
-        stat = await invoke<{ mtimeMs: number }>('sqlfile_save', {
-          path: file.path, text, encoding: file.encoding, eol: file.eol,
-          expectedMtimeMs: null,
-        });
-      }
-      patchTab(id, {
-        file: { ...file, mtimeMs: stat.mtimeMs, savedText: text },
-        label: tabLabelFor(file.path),
-        dirty: false,
-        error: null,
-      });
-      rememberRecent(file.path);
-    } catch (err) {
-      // A silently unwritten file is indistinguishable from a written one.
-      patchTab(id, { error: `Could not save: ${errorDisplay(err)}` });
-    }
-  }, [patchTab, rememberRecent]);
-
-  /** Encoding labels the backend offers, fetched once. */
-  const [encodings, setEncodings] = useState<string[]>(['UTF-8']);
-  useEffect(() => {
-    invoke<string[]>('sqlfile_encodings').then(setEncodings).catch(() => {});
-  }, []);
-
-  /**
-   * Re-read the file with a different encoding.
-   *
-   * Re-reads rather than re-interpreting the string in memory, because the
-   * original bytes are the only place the information still exists — once a
-   * CP1250 file has been decoded as UTF-8, the damage cannot be undone from
-   * the text.
-   */
-  const reopenWithEncoding = useCallback(async (id: number, encoding: string) => {
-    const tab = tabsRef.current.find(t => t.id === id);
-    if (!tab?.file) return;
-    if (isDirty(tab.file, sqlRefs.current.get(id) ?? tab.sql ?? '')
-        && !await confirmDialog('Re-reading the file discards your unsaved edits. Continue?')) {
-      return;
-    }
-    try {
-      const r = await invoke<{ text: string; encoding: string; eol: Eol; mtimeMs: number }>(
-        'sqlfile_open', { path: tab.file.path, encoding });
-      sqlRefs.current.set(id, r.text);
-      patchTab(id, {
-        sql: r.text,
-        file: { path: tab.file.path, encoding: r.encoding, eol: r.eol, mtimeMs: r.mtimeMs, savedText: r.text },
-        dirty: false,
-        error: null,
-      });
-    } catch (err) {
-      patchTab(id, { error: `Could not re-read as ${encoding}: ${errorDisplay(err)}` });
-    }
-  }, [patchTab]);
-
-  /** Re-read a bound file from disk, discarding the buffer. */
-  const reloadFromDisk = useCallback(async (id: number) => {
-    const tab = tabsRef.current.find(t => t.id === id);
-    if (!tab?.file) return;
-    try {
-      const r = await invoke<{ text: string; encoding: string; eol: Eol; mtimeMs: number }>(
-        'sqlfile_open', { path: tab.file.path, encoding: tab.file.encoding });
-      sqlRefs.current.set(id, r.text);
-      patchTab(id, {
-        sql: r.text,
-        file: { path: tab.file.path, encoding: r.encoding, eol: r.eol, mtimeMs: r.mtimeMs, savedText: r.text },
-        dirty: false,
-        error: null,
-      });
-    } catch (err) {
-      patchTab(id, { error: `Could not reload: ${errorDisplay(err)}` });
-    }
-  }, [patchTab]);
-
-  /**
-   * Notice files that changed underneath us.
-   *
-   * On window focus, because that is when the user has plausibly just been in
-   * another tool. A clean buffer reloads silently — there is nothing to lose
-   * and nothing to ask about. A dirty one asks, because either answer discards
-   * somebody's work.
-   */
-  // Reached through refs so a focus
-  // listener that re-subscribes that often is a listener that misses events.
-  const saveActiveRef = useRef(saveActive);
-  useEffect(() => { saveActiveRef.current = saveActive; }, [saveActive]);
-  const rememberRecentRef = useRef(rememberRecent);
-  useEffect(() => { rememberRecentRef.current = rememberRecent; }, [rememberRecent]);
-  const reloadRef = useRef(reloadFromDisk);
-  useEffect(() => { reloadRef.current = reloadFromDisk; }, [reloadFromDisk]);
-
-  useEffect(() => {
-    const check = async () => {
-      for (const tab of tabsRef.current) {
-        if (!tab.file) continue;
-        let stat: { mtimeMs: number } | null = null;
-        try {
-          stat = await invoke<{ mtimeMs: number } | null>('sqlfile_stat', { path: tab.file.path });
-        } catch { continue; }
-        const state = diskState(tab.file, stat);
-        if (state === 'same') continue;
-        if (state === 'deleted') {
-          patchTab(tab.id, { error: `${tab.file.path} no longer exists on disk.` });
-          continue;
-        }
-        const current = sqlRefs.current.get(tab.id) ?? tab.sql ?? '';
-        if (!isDirty(tab.file, current)) {
-          void reloadRef.current(tab.id);
-        } else if (await confirmDialog(
-          `${tab.file.path}\n\nhas changed on disk, and you have unsaved edits.\n\n`
-          + 'Reload from disk and lose your edits?')) {
-          void reloadRef.current(tab.id);
-        } else {
-          // Accept theirs as the new baseline so we stop asking every focus;
-          // the next save will still warn before overwriting.
-          patchTab(tab.id, { file: { ...tab.file, mtimeMs: stat!.mtimeMs } });
-        }
-      }
-    };
-    window.addEventListener('focus', check);
-    return () => window.removeEventListener('focus', check);
-  }, [patchTab]);
 
   const bumpZoom = useCallback((delta: number) => {
     setEditorZoom(delta === 0 ? 100 : Math.max(50, Math.min(300, editorZoom + delta)));
@@ -1749,47 +1090,6 @@ export function QueryTabs({
   // Scope lives HERE (not in LogView) because the view unmounts on result-tab
   // switches and the chosen scope must survive that.
   const [logScope, setLogScope] = useState<'session' | 'run'>('session');
-  // Full connection config (log_dir, prod hard-limit flags) — fetched once.
-  const [connCfg, setConnCfg] = useState<ConnectionConfig | null>(null);
-
-  /**
-   * A connection configured without autocommit holds a transaction open for its
-   * whole life: opened on connect, and re-opened the instant one is settled.
-   *
-   * Without the re-open there would be a window after every Commit where the
-   * next statement silently autocommitted — the one moment a user is least
-   * expecting it, having just deliberately committed.
-   */
-  const manualCommit = connCfg?.autocommit === false;
-  const txCtl = txControls(txMode, manualCommit, serverAutocommit);
-  // A refused BEGIN drops the machine back to `auto`, which would re-trigger
-  // this effect — a tight retry loop against a server that just said no. One
-  // failure stops the re-pinning for the session; the toolbar then shows
-  // ⚡ AUTO and the @@autocommit mismatch, which is the honest report.
-  const pinFailed = useRef(false);
-  useEffect(() => {
-    if (!manualCommit || pinFailed.current) return;
-    if (session.engine !== 'mysql' && session.engine !== 'postgres') return;
-    if (txMode !== 'auto') return;
-    void beginTx().then(() => {
-      if (txModeRef.current === 'auto') pinFailed.current = true;
-    });
-  }, [manualCommit, txMode, session.engine, beginTx]);
-
-  // Poll the server's own setting: on connect, and after every transition, so a
-  // disagreement surfaces rather than waiting to be discovered.
-  useEffect(() => {
-    // SQL Server joins the poll: it reports autocommit from @@OPTIONS bit 2
-    // (IMPLICIT_TRANSACTIONS clear), so the mismatch warning works there too.
-    if (session.engine !== 'mysql' && session.engine !== 'postgres'
-        && session.engine !== 'sqlserver') return;
-    let cancelled = false;
-    invoke<{ held: boolean; server_autocommit: boolean | null }>(
-      'tx_status', { sessionId: session.sessionId })
-      .then(st => { if (!cancelled) setServerAutocommit(st.server_autocommit); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [session.sessionId, session.engine, txMode]);
   // Auto-open the Log view once per session; log the disconnect on the way out
   // (before dropLog wipes the buffer, so the server-log sink still sees it).
   useEffect(() => {
@@ -1885,8 +1185,6 @@ export function QueryTabs({
     insertTextRef.current = (text) => insertIntoEditor(text);
   }, [insertTextRef, insertIntoEditor]);
 
-  const activeTab = tabs.find(t => t.id === activeId) ?? tabs[0];
-
   useEffect(() => {
     if (!activeTab?.error) { setColumnCandidates([]); return; }
     let cancelled = false;
@@ -1922,8 +1220,9 @@ export function QueryTabs({
   // Drop a tab's progress once it is no longer running, so a finished query
   // does not leave a stale figure next to an idle tab.
   useEffect(() => {
-    pruneChProgress(new Set(tabs.filter(t => t.running).map(t => t.id)));
-  }, [tabs]);
+    if (session.engine !== 'clickhouse') return;
+    pruneChProgress(session.sessionId, new Set(tabs.filter(t => t.running).map(t => t.id)));
+  }, [session.engine, session.sessionId, tabs]);
 
   /** Which plugin tab is in front (null when a SQL tab is). */
   const activePanel = activeTab?.panel ?? null;
@@ -1956,72 +1255,6 @@ export function QueryTabs({
     return can(session.engine, it.when);
   };
 
-  // Persist the buffers: debounced while typing (the text itself is synced into
-  // state on a 250 ms debounce already), and once more on unmount so a
-  // disconnect or a quit never loses the last keystrokes.
-  //
-  // A scratch session is the exception: its connectionId is a one-off UUID,
-  // so a persisted buffer could never be restored — it would be localStorage
-  // garbage keyed to a dead id. Scratch means nothing persists, by definition.
-  const persistBuffers = useCallback(() => {
-    if (session.scratch) return;
-    saveBuffers(session.connectionId, tabsRef.current.map(t => ({
-      label: t.label,
-      color: t.color,
-      sql: t.panel ? '' : sqlRefs.current.get(t.id) ?? t.sql,
-      panel: t.panel,
-      view: t.view,
-      editor: t.panel ? undefined : editorStatesRef.current.get(t.bid),
-      active: t.id === activeIdRef.current,
-      bid: t.bid,
-    })));
-  }, [session.connectionId, session.scratch]);
-  const editorStateTimer = useRef(0);
-  const rememberEditorState = useCallback((bid: string, state: StoredEditorState) => {
-    editorStatesRef.current.set(bid, state);
-    window.clearTimeout(editorStateTimer.current);
-    editorStateTimer.current = window.setTimeout(persistBuffers, 500);
-  }, [persistBuffers]);
-  useEffect(() => {
-    const t = window.setTimeout(persistBuffers, 700);
-    return () => window.clearTimeout(t);
-  }, [tabs, activeId, persistBuffers]);
-  useEffect(() => () => {
-    window.clearTimeout(editorStateTimer.current);
-    persistBuffers();
-  }, [persistBuffers]);
-
-  // Persist the undo history alongside the buffers (Editor §5.2). Serialized
-  // pruned to the tabs still open, and the in-memory copy is pruned to match so
-  // a long session of open/close does not accumulate dead stacks. Debounced on
-  // change, and flushed once on unmount so a disconnect keeps the last edits.
-  const undoPersistTimer = useRef(0);
-  const persistUndoHistory = useCallback(() => {
-    if (session.scratch) return;   // scratch persists nothing (see persistBuffers)
-    const bids = tabsRef.current.filter(t => !t.panel).map(t => t.bid);
-    const value = serializeHistoryBlob(undoHistRef.current, bids);
-    undoHistRef.current = parseHistoryBlob(value);
-    // No stacks left (every tab with history was closed) = a cleared blob —
-    // remove the file rather than persisting an empty one.
-    void (Object.keys(undoHistRef.current).length === 0
-      ? invoke('instance_data_remove', {
-          connectionId: session.connectionId, key: EDITOR_HISTORY_KEY,
-        })
-      : invoke('instance_data_set', {
-          connectionId: session.connectionId, key: EDITOR_HISTORY_KEY, value,
-        })
-    ).catch(() => {});   // a failed history save must never interrupt editing
-  }, [session.connectionId, session.scratch]);
-  const rememberHistory = useCallback((bid: string, h: unknown) => {
-    undoHistRef.current = withHistory(undoHistRef.current, bid, h);
-    window.clearTimeout(undoPersistTimer.current);
-    undoPersistTimer.current = window.setTimeout(persistUndoHistory, 900);
-  }, [persistUndoHistory]);
-  useEffect(() => () => {
-    window.clearTimeout(undoPersistTimer.current);
-    persistUndoHistory();
-  }, [persistUndoHistory]);
-
   // Disconnecting takes the whole workspace away, so a Playground run would be
   // left with nothing to manage it — stop it here (closing its TAB does not).
   useEffect(() => () => {
@@ -2045,7 +1278,8 @@ export function QueryTabs({
     if (!tab || tab.panel) return;
     sqlRefs.current.delete(tab.id);
     insertRefs.current.delete(tab.id);
-  }, []);
+    forgetCursor(tab.id);
+  }, [sqlRefs]);
 
   /**
    * Keep only the tabs `keep` accepts — "Close other tabs" / "Close tabs to
@@ -2099,121 +1333,6 @@ export function QueryTabs({
   useEffect(() => {
     if (activeTab && !activeTab.panel) lastSqlTabRef.current = activeTab.id;
   }, [activeTab]);
-
-
-  // ── Keystroke isolation ─────────────────────────────────────────────────
-  // CodeMirror keeps its own buffer; pushing every keystroke into React state
-  // re-renders the whole tab tree (grids included) and makes typing lag.
-  // The live text lives in a ref; state syncs on a 250 ms debounce.
-  const sqlRefs = useRef<Map<number, string>>(new Map());
-  const sqlSyncTimer = useRef(0);
-  /** Marked lines per tab, persisted with the buffer. */
-  const bookmarksRef = useRef<Map<number, Bookmark[]>>(new Map());
-  // Bumped only to re-render when a mark changes; the list lives in a ref.
-  const [bookmarkTick, setBookmarkTick] = useState(0);
-  void bookmarkTick;
-  const marksFor = useCallback((tabId: number): Bookmark[] => {
-    const cached = bookmarksRef.current.get(tabId);
-    if (cached) return cached;
-    const loaded = loadBookmarks(bookmarkKey(session.connectionId, tabId), localStorage);
-    bookmarksRef.current.set(tabId, loaded);
-    return loaded;
-  }, [session.connectionId]);
-
-  /** Version history per tab, so an overwrite is recoverable. */
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const historyRef = useRef<Map<number, BufferVersion[]>>(new Map());
-  // Bumped purely to re-render when a version lands — the list itself lives in
-  // a ref so recording does not re-render on every keystroke.
-  const [historyTick, setHistoryTick] = useState(0);
-  void historyTick;
-
-  /**
-   * Record a version if the policy says so.
-   *
-   * Called on every buffer change and on every run. The policy (utils/
-   * bufferHistory) decides what is worth keeping — crucially it captures a
-   * large deletion immediately, which is the moment work actually disappears.
-   */
-  const recordVersion = useCallback((
-    tabId: number, text: string, trigger: 'edit' | 'run' | 'manual' = 'edit',
-  ) => {
-    const key = historyKey(session.connectionId, tabId);
-    const existing = historyRef.current.get(tabId) ?? loadHistory(key, localStorage);
-    const next = snapshot(existing, text, Date.now(), trigger);
-    if (next === existing) {
-      historyRef.current.set(tabId, existing);
-      return;
-    }
-    historyRef.current.set(tabId, next);
-    if (!session.scratch) saveHistory(key, next, localStorage);
-    setHistoryTick(n => n + 1);
-  }, [session.connectionId, session.scratch]);
-
-  useEffect(() => {
-    const tabId = activeTab?.id;
-    if (tabId === undefined) return;   // no tabs open — nothing to bookmark
-    const setMarks = (marks: Bookmark[]) => {
-      bookmarksRef.current.set(tabId, marks);
-      // In-session only for scratch — the storage key would outlive its use.
-      if (!session.scratch) saveBookmarks(bookmarkKey(session.connectionId, tabId), marks, localStorage);
-      setBookmarkTick(n => n + 1);
-    };
-    const onToggle = (e: Event) => {
-      const line = (e as CustomEvent<{ line: number }>).detail?.line;
-      if (typeof line === 'number') setMarks(toggleBookmark(marksFor(tabId), line));
-    };
-    const jump = (find: typeof nextBookmark) => (e: Event) => {
-      const line = (e as CustomEvent<{ line: number }>).detail?.line ?? 1;
-      const hit = find(marksFor(tabId), line);
-      if (hit) {
-        window.dispatchEvent(new CustomEvent('dbgui:goto-line', { detail: { line: hit.line, tabId } }));
-      }
-    };
-    const onNext = jump(nextBookmark);
-    const onPrev = jump(prevBookmark);
-    window.addEventListener('dbgui:bookmark-toggle', onToggle);
-    window.addEventListener('dbgui:bookmark-next', onNext);
-    window.addEventListener('dbgui:bookmark-prev', onPrev);
-    return () => {
-      window.removeEventListener('dbgui:bookmark-toggle', onToggle);
-      window.removeEventListener('dbgui:bookmark-next', onNext);
-      window.removeEventListener('dbgui:bookmark-prev', onPrev);
-    };
-  }, [activeTab?.id, session.connectionId, session.scratch, marksFor]);
-
-  const handleSqlChange = useCallback((tabId: number, sql: string) => {
-    sqlRefs.current.set(tabId, sql);
-    window.clearTimeout(sqlSyncTimer.current);
-    sqlSyncTimer.current = window.setTimeout(() => {
-      // Coalesced onto the debounce tick: snapshotting a version on every
-      // keystroke ran a full-buffer diff (and a localStorage write when the
-      // policy kept it) on the hot typing path. 'run'/'manual' stay immediate.
-      recordVersion(tabId, sqlRefs.current.get(tabId) ?? sql, 'edit');
-      setTabs(prev => prev.map(t => {
-        const live = sqlRefs.current.get(t.id);
-        if (live === undefined || live === t.sql) return t;
-        // The editor keeps gutter markers across token-preserving whitespace edits but
-        // clears them after substantive changes. Cached auto-EXPLAIN plans are
-        // invalidated conservatively because an edit can renumber statements.
-        return { ...t, sql: live, autoPlans: {}, dirty: isDirty(t.file, live) };
-      }));
-    }, 250);
-  }, [recordVersion]);
-  useEffect(() => () => window.clearTimeout(sqlSyncTimer.current), []);
-  const flushSql = useCallback(() => {
-    window.clearTimeout(sqlSyncTimer.current);
-    setTabs(prev => prev.map(t => {
-      const live = sqlRefs.current.get(t.id);
-      // Same rule as the debounced sync: cached auto-EXPLAIN plans are
-      // conservatively invalidated; token-preserving whitespace edits keep gutter markers.
-      return live !== undefined && live !== t.sql ? { ...t, sql: live, autoPlans: {} } : t;
-    }));
-  }, []);
-  /** Always-fresh buffer text (ref first, state as fallback). */
-  const liveSql = useCallback(
-    (tab: QueryTab) => sqlRefs.current.get(tab.id) ?? tab.sql,
-    []);
 
   const addTab = useCallback(() => {
     // Numbered from the OPEN SQL tabs, not a global counter: with zero tabs
@@ -2641,11 +1760,12 @@ export function QueryTabs({
     on('dbgui:insert-sql', onInsertSql);
     on('dbgui:browse-table', onBrowseTable);
     return () => { un.forEach(f => f()); };
-  }, [openOrFocusPanel, session.connectionId, session.sessionId]);
+  }, [openOrFocusPanel, rememberRecentRef, saveActiveRef, session.connectionId, session.sessionId, sqlRefs]);
 
-  // Connected DB user — captured once per session, stamped into the audit log.
-  // A ref (not state): only read at execution time, never rendered.
+  // Connected DB user — captured once per session, stamped into the audit log
+  // and forwarded to DataBrowser.
   const dbUserRef = useRef('');
+  const [dbUser, setDbUser] = useState('');
   const [charset, setCharset] = useState('');
   /** The outline pane beside the editor — remembered, like every other pane. */
   const [outlineOpen, setOutlineOpen] = useState<boolean>(
@@ -2655,13 +1775,28 @@ export function QueryTabs({
     return !v;
   }), []);
   useEffect(() => {
+    let cancelled = false;
     const sql = session.engine === 'mysql' ? 'SELECT CURRENT_USER()'
       : session.engine === 'postgres' ? 'SELECT current_user'
       : null;
-    if (!sql) { dbUserRef.current = session.engine; return; }
+    if (!sql) {
+      dbUserRef.current = session.engine;
+      queueMicrotask(() => { if (!cancelled) setDbUser(session.engine); });
+      return () => { cancelled = true; };
+    }
     invoke<QueryResult>('monitor_query', { sessionId: session.sessionId, sql })
-      .then(r => { dbUserRef.current = String(r.rows[0]?.[0] ?? ''); })
-      .catch(() => { dbUserRef.current = ''; });
+      .then(r => {
+        if (cancelled) return;
+        const user = String(r.rows[0]?.[0] ?? '');
+        dbUserRef.current = user;
+        setDbUser(user);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        dbUserRef.current = '';
+        setDbUser('');
+      });
+    return () => { cancelled = true; };
   }, [session.sessionId, session.engine]);
   // Result character set — shown in the result meta bar (RazorSQL-style).
   useEffect(() => {
@@ -2705,7 +1840,7 @@ export function QueryTabs({
       detail: `derived query (${label})`,
       line: `▸ derived query (${label}) — generated from the result's query, not written by hand` });
     void executeSql(sql, t.id);
-  }, [executeSql, commitTabs, sid]);
+  }, [executeSql, commitTabs, sid, sqlRefs]);
 
   const handleVarRun = useCallback((values: Record<string, VarValue>) => {
     const prompt = varPrompt;
@@ -2819,7 +1954,7 @@ export function QueryTabs({
     { columns: new Map(), indexed: new Map() });
   const diagInflightRef = useRef<Set<string>>(new Set());
   const diagIdxInflightRef = useRef<Set<string>>(new Set());
-  const [diagCounts, setDiagCounts] = useState({ errors: 0, warnings: 0, infos: 0 });
+  const [diagCounts, setDiagCounts] = useState<DiagCounts>({ errors: 0, warnings: 0, infos: 0 });
 
   const buildDiagContext = useCallback((doc: string): DiagContext => {
     const objects = new Set<string>();
@@ -3114,97 +2249,6 @@ export function QueryTabs({
       </div>
 
       <div className="qtab-body">
-
-
-        {preflight && (
-          <Suspense fallback={null}>
-          <ScriptPreflight
-            report={preflight.report}
-            connectionName={session.connectionName}
-            environment={session.environment}
-            readOnly={session.readOnly}
-            onCancel={() => setPreflight(null)}
-            onRun={() => {
-              const { sql, tabId, from, noResults } = preflight;
-              setPreflight(null);
-              // Straight to execution: the pre-flight *is* the confirmation,
-              // and running it again would ask the same question twice.
-              executeSql(sql, tabId, from, noResults);
-            }}
-          />
-          </Suspense>
-        )}
-
-        {/* Variable prompt */}
-        {varPrompt && (
-          <Suspense fallback={null}>
-          <VariablePrompt
-            connectionId={session.connectionId}
-            variables={varPrompt.vars}
-            onRun={handleVarRun}
-            onCancel={() => setVarPrompt(null)}
-          />
-          </Suspense>
-        )}
-
-        {/* Quick Definition: the DDL of the object under the caret (⌘Y). */}
-        {peekDdl && (
-          <DdlModal
-            title={peekDdl.title}
-            sql={peekDdl.sql}
-            onClose={() => setPeekDdl(null)}
-            onInsert={() => { insertIntoEditor(peekDdl.sql, focusSqlTab()); setPeekDdl(null); }}
-          />
-        )}
-
-        {/* MySQL optimizer trace — the JSON "why this plan", read-only. */}
-        {traceJson !== null && (
-          <div className="modal-overlay" onMouseDown={() => setTraceJson(null)}>
-            <div className="modal ai-modal" onMouseDown={e => e.stopPropagation()}>
-              <div className="modal-header">
-                <span className="modal-title">🔬 Optimizer trace</span>
-                <div style={{ flex: 1 }} />
-                <button className="toolbar-btn" onClick={() => navigator.clipboard.writeText(traceJson)}>Copy</button>
-                <button className="icon-btn" onClick={() => setTraceJson(null)} title="Close">×</button>
-              </div>
-              <div className="ai-body">
-                <pre className="ai-result">{traceJson}</pre>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* AI assistant — generate / explain / fix. Results are reviewable; the
-            "Insert" drops the SQL into the editor, never auto-runs. */}
-        {aiModal && (
-          <Suspense fallback={null}>
-          <AiAssistModal
-            engine={session.engine}
-            mode={aiModal.mode}
-            sql={aiModal.sql}
-            error={aiModal.error}
-            getSchemaContext={getAiSchemaContext}
-            onInsert={sql => insertIntoEditor(sql, focusSqlTab())}
-            onClose={() => setAiModal(null)}
-          />
-          </Suspense>
-        )}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         {/* Every tab stays mounted, inactive ones hidden — CodeMirror state,
             panel state, grids and scroll positions all survive switching. */}
         {tabs.length === 0 && (
@@ -3232,7 +2276,9 @@ export function QueryTabs({
               /* Once refreshed, a panel stays mounted for its whole life. The
                  visibility context stops polling whenever its tab is hidden. */
               <TabVisibleProvider value={tab.id === activeId}>
-                <Suspense fallback={null}>{panelFor(tab)}</Suspense>
+                <ErrorBoundary key={tab.id} inline panelTitle={tab.label}>
+                  <Suspense fallback={null}>{panelFor(tab)}</Suspense>
+                </ErrorBoundary>
               </TabVisibleProvider>
             )}
           </div>
@@ -3243,169 +2289,33 @@ export function QueryTabs({
             style={{ display: tab.id === activeId ? 'flex' : 'none' }}
             ref={tab.id === activeId ? splitWrapRef : undefined}
           >
-            <div className="editor-toolbar">
-              {supportsDbSelect && (
-                /* In-DOM dropdown (MenuSelect), not a native select: the
-                   native popup is an OS-toolkit menu — GTK-fonted and
-                   unthemeable on Linux, subtly different on every desktop.
-                   This one is the same pixels everywhere. */
-                <MenuSelect
-                  className="db-roulette"
-                  title="Default database for editor queries (unqualified names resolve here)"
-                  value={currentDb}
-                  options={[{ value: '', label: '— no default DB —' },
-                    ...dbList.map(d => ({ value: d, label: d }))]}
-                  onChange={changeDb}
-                  onOpen={() => { void refreshDbList(); }}
-                />
-              )}
-              {/* Identity, then actions as icons. The old row spelled out
-                  "⌘↵ run statement/selection · ⌘⇧↵ run all (script) · ⌘⇧F
-                  format" on every tab forever — a keyboard reference that
-                  stopped being news after the first day and pushed the actual
-                  controls off the edge. The shortcuts now live in the tooltips,
-                  where they are still one hover away. */}
-              <span className="session-badge" title={`${session.connectionName} · ${session.engine}`}>
-                <EngineLogo engine={session.engine} size={13} title={false} />
-                {session.connectionName}
-              </span>
-              <button
-                className={`toolbar-btn icon-only${editorWrap ? ' toolbar-btn-on' : ''}`}
-                title={`Word wrap — ${editorWrap ? 'on' : 'off'} (${SC.wrap})`}
-                aria-pressed={editorWrap}
-                onClick={() => window.dispatchEvent(new CustomEvent('dbgui:toggle-wrap'))}
-              >⏎</button>
-              {session.engine !== 'redis' && (
-                <button
-                  className="toolbar-btn icon-only"
-                  title={`Format SQL (${SC.format})`}
-                  onClick={() => window.dispatchEvent(new CustomEvent('dbgui:format-sql', { detail: { tabId: activeId } }))}
-                  disabled={!tab.sql.trim()}
-                >{/* Was ⌘ — a glyph that names a key most of the world does
-                     not have, on a button that formats SQL. The pilcrow reads
-                     as "tidy the text" everywhere. */}¶</button>
-              )}
-              {session.engine !== 'redis' && (
-                <button
-                  className="toolbar-btn icon-only"
-                  title={`Explain statement at cursor (${SC.explain})`}
-                  onClick={() => explainTriggerRef.current?.()}
-                  disabled={!tab.sql.trim() || tab.running}
-                >🔬</button>
-              )}
-              {session.engine !== 'redis' && (
-                <button
-                  className={`toolbar-btn icon-only${outlineOpen ? ' active' : ''}`}
-                  title="Outline — the statements in this script"
-                  onClick={toggleOutline}
-                >☰</button>
-              )}
-              <button
-                className={`toolbar-btn icon-only${historyOpen ? ' active' : ''}`}
-                title="Local history — earlier versions of this buffer"
-                onClick={() => setHistoryOpen(v => !v)}
-              >🕰</button>
-              {/* DuckDB spatial — on-demand INSTALL/LOAD of the extension
-                  (owner decision: never bundled). GEOMETRY itself is core and
-                  reads offline; this unlocks ST_*, ST_Read and GeoParquet
-                  COPY. A failed one-time download greys the button with the
-                  reason on hover — shown, greyed and explained, never hidden
-                  and never `disabled` (a disabled element fires no hover). */}
-              {session.engine === 'duckdb' && (
-                duckdbSpatial.status === 'failed' ? (
-                  <span className="unavail" style={{ display: 'contents' }}
-                    data-tip={duckdbSpatial.network
-                      ? `Spatial functions unavailable — enabling them downloads the extension once from DuckDB's extension repository, and that failed: ${duckdbSpatial.reason}. Reconnect (with network) to retry; everything else, including reading GEOMETRY columns, works without it.`
-                      : `Spatial extension failed to load: ${duckdbSpatial.reason}. Reconnect to retry.`}>
-                    <button className="toolbar-btn icon-only" tabIndex={-1}>🌐</button>
-                  </span>
-                ) : (
-                  <button
-                    className={`toolbar-btn icon-only${duckdbSpatial.status === 'on' ? ' toolbar-btn-on' : ''}`}
-                    title={duckdbSpatial.status === 'on'
-                      ? 'Spatial extension loaded on this session — ST_* functions, ST_Read (shapefiles/GeoJSON) and GeoParquet writing via COPY (SELECT …) TO (FORMAT PARQUET) are available'
-                      : duckdbSpatial.status === 'enabling'
-                        ? 'Enabling the spatial extension… (INSTALL downloads once from DuckDB\'s extension repository)'
-                        : 'Enable spatial functions — ST_*, ST_Read, GeoParquet. One-time download from DuckDB\'s extension repository; afterwards LOAD works offline'}
-                    aria-pressed={duckdbSpatial.status === 'on'}
-                    onClick={() => enableDuckdbSpatial(session.sessionId, session.connectionName)}
-                  >{duckdbSpatial.status === 'enabling' ? '…' : '🌐'}</button>
-                )
-              )}
-              {tab.running ? (
-                <>
-                  {/* ClickHouse-only live read progress. Nothing renders for
-                      other engines or for CH queries that finish before the
-                      first sample — the button alone shows the running state. */}
-                  <ChProgressBadge tabId={tab.id} />
-                  <button className="cancel-btn" onClick={cancelQuery}>
-                    ■ Cancel
-                  </button>
-                </>
-              ) : (
-                <span className="run-split">
-                  <button
-                    className={`run-btn run-btn-go${txOpen ? ' run-btn-tx' : ''}`}
-                    onClick={() => (runTriggerRef.current ?? (() => runQuery(liveSql(tab))))()}
-                    disabled={!tab.sql.trim()}
-                    title={txOpen ? `Run (${SC.run}) — inside the open manual transaction` : `Run (${SC.run})`}
-                  >
-                    <span className="run-play">▶</span> Run{txOpen ? ' · tx' : ''}
-                  </button>
-                  <button
-                    className="run-btn run-btn-caret"
-                    title="More ways to run"
-                    aria-haspopup="menu"
-                    disabled={!tab.sql.trim()}
-                    onClick={e => {
-                      const r = e.currentTarget.getBoundingClientRect();
-                      setRunMenu({ x: r.left, y: r.bottom + 4, tabId: tab.id });
-                    }}
-                  >▾</button>
-                </span>
-              )}
-              {/* Commit and Rollback are always ON SCREEN, enabled only when a
-                  connection is actually pinned — a button that appears the
-                  moment it becomes usable is a button nobody finds, and one
-                  that is clickable while nothing is held would settle whichever
-                  pooled connection it reached. `@@autocommit` rides alongside
-                  so the server's own view is never a guess. */}
-              {session.engine !== 'redis' && (
-                <span className={`tx-controls${txOpen ? ' tx-controls-open' : ''}`}>
-                  <button
-                    className={`toolbar-btn ${txOpen ? 'tx-open-btn' : 'tx-auto'}`}
-                    disabled={!txCtl.canBegin && !txOpen}
-                    title={txOpen
-                      ? (manualCommit
-                        ? 'This connection runs with autocommit OFF — a transaction is held open for the whole session. Nothing is durable until you Commit.'
-                        : 'Manual transaction open — statements run on one held connection until COMMIT/ROLLBACK')
-                      : 'Autocommit — each statement commits immediately. Click to open a manual transaction'}
-                    onClick={txCtl.canBegin ? () => { void beginTx(); } : undefined}
-                  >{txBusy ? '…' : txOpen ? '● TX' : '⚡ AUTO'}</button>
-                  <button className="toolbar-btn tx-commit"
-                    title={txOpen ? 'COMMIT' : 'Nothing to commit — this connection autocommits every statement'}
-                    disabled={!txCtl.canSettle}
-                    onClick={() => { void endTx('commit_transaction'); }}>Commit</button>
-                  <button className="toolbar-btn tx-rollback"
-                    title={txOpen ? 'ROLLBACK' : 'Nothing to roll back — this connection autocommits every statement'}
-                    disabled={!txCtl.canSettle}
-                    onClick={() => { void endTx('rollback_transaction'); }}>Rollback</button>
-                  {serverAutocommit !== null && (
-                    // Compared against the CONNECTION's setting, not against
-                    // whether a transaction is open: `@@autocommit` reports the
-                    // connection's mode and stays 1 inside a plain BEGIN, so
-                    // comparing it to the held state would flag every ordinary
-                    // manual transaction as a fault.
-                    <span
-                      className={`tx-server${txCtl.mismatch ? ' tx-server-warn' : ''}`}
-                      title={txCtl.mismatch
-                        ? `This connection is set to autocommit ${manualCommit ? 'OFF' : 'ON'}, but the server reports ${serverAutocommit ? 'ON' : 'OFF'}. A SET autocommit run in the editor only reaches the one pooled connection it ran on — change it on the connection instead.`
-                        : `The server reports autocommit ${serverAutocommit ? 'ON' : 'OFF'} — matching this connection's setting`}
-                    >{txCtl.mismatch ? '⚠ ' : ''}@@autocommit={serverAutocommit ? 1 : 0}</span>
-                  )}
-                </span>
-              )}
-            </div>
+            <EditorToolbar
+              session={session}
+              tab={tab}
+              activeId={activeId}
+              supportsDbSelect={supportsDbSelect}
+              dbList={dbList}
+              currentDb={currentDb}
+              onChangeDb={changeDb}
+              onRefreshDbList={() => { void refreshDbList(); }}
+              editorWrap={editorWrap}
+              outlineOpen={outlineOpen}
+              historyOpen={historyOpen}
+              onToggleOutline={toggleOutline}
+              onToggleHistory={() => setHistoryOpen(v => !v)}
+              onExplainNow={() => explainTriggerRef.current?.()}
+              duckdbSpatial={duckdbSpatial}
+              onCancel={cancelQuery}
+              onRun={() => (runTriggerRef.current ?? (() => runQuery(liveSql(tab))))()}
+              onOpenRunMenu={(x, y, tabId) => setRunMenu({ x, y, tabId })}
+              txOpen={txOpen}
+              txBusy={txBusy}
+              manualCommit={manualCommit}
+              serverAutocommit={serverAutocommit}
+              txCtl={txCtl}
+              onBeginTx={() => { void beginTx(); }}
+              onEndTx={cmd => { void endTx(cmd); }}
+            />
 
             {/* Environment tint: the editor frame carries the session's
                 environment colors (prod red, test amber — the .env-* chips'
@@ -3513,522 +2423,189 @@ export function QueryTabs({
             </div>
             <div className="v-resizer" onMouseDown={dragEditor} title="Drag to resize editor" />
 
-            {tab.error && (() => {
-              const location = tab.errorLocation;
-              const guide = errorGuidance(tab.error, {
-                sql: location?.sql ?? tab.sql,
-                tables: completions.map(relation => relation.label),
-                columns: columnCandidates,
-              });
-              const errorGoto = guide?.goto && location
-                ? { from: location.from + guide.goto.from, to: location.from + guide.goto.to }
-                : guide?.goto;
-              return (
-                <div className="query-error">
-                  <div className="query-error-summary">
-                    <span className="query-error-msg">{tab.error}</span>
-                    <button className="icon-btn query-error-close" aria-label="Close error" title="Dismiss error"
-                      onClick={() => patchTab(tab.id, { error: null })}>×</button>
-                  </div>
-                  {guide && (
-                    <div className="query-error-guidance">
-                      <strong>{guide.title}</strong>
-                      <span>{guide.detail}</span>
-                    </div>
-                  )}
-                  <div className="query-error-actions">
-                    {errorGoto && (
-                      <button className="toolbar-btn"
-                        onClick={() => window.dispatchEvent(new CustomEvent('dbgui:goto-range', { detail: errorGoto }))}>
-                        Go to error
-                      </button>
-                    )}
-                    {guide?.insertSql && (
-                      <button className="toolbar-btn"
-                        onClick={() => window.dispatchEvent(new CustomEvent('dbgui:insert-sql', {
-                          detail: { sql: guide.insertSql, tabId: tab.id },
-                        }))}>
-                        Insert {guide.insertSql}
-                      </button>
-                    )}
-                    {guide?.schemaObject && (
-                      <button className="toolbar-btn"
-                        onClick={() => window.dispatchEvent(new CustomEvent('dbgui:reveal-object', {
-                          detail: { name: guide.schemaObject },
-                        }))}>
-                        Open object
-                      </button>
-                    )}
-                    <button className="toolbar-btn" onClick={() => {
-                      const text = `${tab.error}${guide ? `\n${guide.title}\n${guide.detail}` : ''}\n\n${tab.sql}`;
-                      void navigator.clipboard.writeText(text);
-                    }}>Copy diagnostics</button>
-                    <button
-                      className={`toolbar-btn query-error-fix${aiUnavailableReason ? ' unavail' : ''}`}
-                      data-tip={aiUnavailableReason ?? 'Ask the AI assistant to fix this query'}
-                      aria-disabled={aiUnavailableReason ? true : undefined}
-                      onClick={() => {
-                        if (aiUnavailableReason) return;
-                        openAiAssistant('fix', currentEditorSql(), tab.error ?? '');
-                      }}>
-                      ✦ Fix with AI
-                    </button>
-                  </div>
-                </div>
-              );
-            })()}
+            <QueryErrorBanner
+              tab={tab}
+              tables={completions.map(relation => relation.label)}
+              columns={columnCandidates}
+              aiUnavailableReason={aiUnavailableReason}
+              onDismiss={() => patchTab(tab.id, { error: null })}
+              onFixWithAi={err => openAiAssistant('fix', currentEditorSql(), err)}
+            />
 
             {(tab.result || tab.scriptResults || tab.explain || tab.browsers.length > 0 || sessionLogNonEmpty) && (
-              <div className="result-area">
-                {/* ADS-style result tabs — Grid + Log always, others when present */}
-                <ResultTabBar tab={tab} sid={sid} patchTab={patchTab} setTabs={setTabs} />
-
-                {/* Views stay mounted while their tab exists — switching only
-                    toggles visibility, so nothing reloads or loses state */}
-                {tab.scriptResults && tab.scriptResultView != null && tab.scriptResults[tab.scriptResultView]?.result ? (
-                  /* One script result, full area — picked by the Result N tabs. */
-                  (() => {
-                    const line = tab.scriptResults![tab.scriptResultView!];
-                    const result = line.result!;
-                    return (
-                      <div className="result-keepalive" style={{ display: tab.view === 'grid' ? undefined : 'none' }}>
-                        <div className="result-meta">
-                          <span title={line.text}>{`statement ${tab.scriptResultView! + 1}`}</span>
-                          {' · '}
-                          {line.rows !== undefined && line.rows !== null ? `${line.rows} row(s)` : ''}
-                          {line.ms !== undefined && ` · ${fmtDuration(line.ms)}`}
-                          {result.rows.length < (line.rows ?? result.rows.length)
-                            && ` · first ${result.rows.length.toLocaleString()} shown`}
-                        </div>
-                        <ResultSetTabs result={result} engine={session.engine} apiOutRef={gridApiRef}
-                          sessionId={session.sessionId} sourceSql={line.text}
-                          onRunDerived={runDerivedQuery} />
-                      </div>
-                    );
-                  })()
-                ) : tab.result && (
-                  <div className="result-keepalive" style={{ display: tab.view === 'grid' ? undefined : 'none' }}>
-                    <div className="result-meta">
-                      {tab.result.rows_affected != null
-                        ? `${tab.result.rows_affected} row(s) affected`
-                        : `${tab.result.rows.length} row(s)`}
-                      {' · '}
-                      <span title={`wall: ${resultWallMs(tab.result, tab.stmtRuns, tab.resultStmtIdx)} ms · execution: ${Math.round(tab.result.execution_ms)} ms · fetching: ${Math.round(tab.result.fetch_ms ?? 0)} ms · UI overhead: ${resultOverheadMs(tab.result, resultWallMs(tab.result, tab.stmtRuns, tab.resultStmtIdx))} ms`}>
-                        {resultWallMs(tab.result, tab.stmtRuns, tab.resultStmtIdx)}ms
-                      </span>
-                      {tab.prodCap !== null && (
-                        <span className="result-prodcap"
-                          title="Prod row cap applied (Settings → Safety) — the status-bar Default LIMIT choice overrides it">
-                          ⚠ prod cap {tab.prodCap.toLocaleString()}
-                        </span>
-                      )}
-                      {tab.result.truncated && (
-                        <span className="result-prodcap"
-                          title="The backend row cap cut this result — the server had more rows than shown. Narrow the query or add a LIMIT.">
-                          ⚠ truncated at {tab.result.rows.length.toLocaleString()} rows
-                        </span>
-                      )}
-                      {charset && <span className="result-charset" title={`Server charset: ${charset} · cells decoded to Unicode (UTF-8) for display`}>🌐 {charset}</span>}
-                    </div>
-                    {/* A write/SET/DDL has no result set — say so out loud instead
-                        of rendering an empty area (the "ran but nothing showed" bug). */}
-                    {resultKind(tab.result, tab.resultSql ?? '') === 'rows'
-                      ? <ResultSetTabs result={tab.result} engine={session.engine} apiOutRef={gridApiRef}
-                          sessionId={session.sessionId} sourceSql={tab.resultSql ?? undefined}
-                          onRunDerived={runDerivedQuery} />
-                      : (
-                        <div className="result-ok">
-                          <span className="result-ok-icon">✓</span>
-                          <span>{resultSummary(tab.result, tab.resultSql ?? '')}</span>
-                        </div>
-                      )}
-                  </div>
-                )}
-
-                {/* Mounted only while selected: the canvas and its resize
-                    observer cost nothing when the tab is not open, and the
-                    picker state is cheap to rebuild. */}
-                {tab.view === 'map' && tab.result && (
-                  <Suspense fallback={null}>
-                  <GraphicsView
-                    columns={tab.result.columns}
-                    rows={tab.result.rows}
-                    initialMode={mappableResult(
-                      tab.result.columns.map(c => ({ name: c.name, typeName: c.type_name })),
-                      tab.result.rows,
-                    ) ? 'map' : 'chart'}
-                    onSelectRow={row => gridApiRef.current?.selectRow(row)}
-                    initialBbox={tab.result.geo_bbox ?? null}
-                    engine={session.engine}
-                    sourceSql={tab.resultSql}
-                    onRunDerived={runDerivedQuery}
-                  />
-                  </Suspense>
-                )}
-
-                {tab.view === 'plan' && tab.explain && (
-                  <Suspense fallback={null}>
-                  <ExplainView
-                    data={tab.explain}
-                    sessionId={session.sessionId}
-                    // The plan history lives ON THE TAB (per-tab, in-memory):
-                    // it survives the plan view unmounting, and comparing
-                    // against another session's runs was never meaningful.
-                    runs={tab.planRuns}
-                    onRecordRuns={runs => patchTab(tab.id, { planRuns: runs })}
-                    onAiExplain={evidence => openAiAssistant('plan', evidence)}
-                    aiUnavailableReason={aiUnavailableReason}
-                    onAnalyze={async () => {
-                      if (await confirmDialog('EXPLAIN ANALYZE executes the statement. Continue?')) {
-                        runExplain(tab.explain!.sql, true);
-                      }
-                    }}
-                    onMode={m => runExplain(tab.explain!.sql, false, m)}
-                  />
-                  </Suspense>
-                )}
-
-                {tab.browsers.map((bt, bi) => (
-                  <div
-                    key={`${session.sessionId}:${bt}`}
-                    className="result-keepalive"
-                    style={{ display: tab.view === 'browser' && tab.activeBrowser === bi ? undefined : 'none' }}
-                  >
-                    <Suspense fallback={null}>
-                    <DataBrowser
-                      sessionId={session.sessionId}
-                      table={bt}
-                      resultLabel={`Result ${bi + 1}`}
-                      engine={session.engine}
-                      connectionName={session.connectionName}
-                      connectionId={session.connectionId}
-                      dbUser={dbUserRef.current}
-                      txOpen={txOpen}
-                      onBeginTx={async () => { await beginTx(); }}
-                      onEndTx={async cmd => { await endTx(cmd); }}
-                      showGraphics={tab.browserGraphics}
-                      onToggleGraphics={() => patchTab(tab.id, { browserGraphics: !tab.browserGraphics })}
-                      onClose={() => setTabs(prev => prev.map(t => {
-                        if (t.id !== tab.id) return t;
-                        const browsers = t.browsers.filter((_, i) => i !== bi);
-                        const activeBrowser = Math.max(0, Math.min(t.activeBrowser, browsers.length - 1));
-                        return { ...t, browsers, activeBrowser, view: browsers.length ? t.view : 'grid' };
-                      }))}
-                      onRunDerived={runDerivedQuery}
-                      onFkNavigate={fkTable => {
-                        // FK navigation opens a NEW result (keeps the current one)
-                        setTabs(prev => prev.map(t => {
-                          if (t.id !== tab.id) return t;
-                          const idx = t.browsers.indexOf(fkTable);
-                          const browsers = idx >= 0 ? t.browsers : [...t.browsers, fkTable];
-                          return { ...t, browsers, activeBrowser: idx >= 0 ? idx : browsers.length - 1 };
-                        }));
-                      }}
-                    />
-                    </Suspense>
-                  </div>
-                ))}
-
-                {tab.view === 'log' && (
-                  <LogView
-                    sid={sid}
-                    connectionName={session.connectionName}
-                    scope={logScope}
-                    onScope={setLogScope}
-                  />
-                )}
-              </div>
+              <ResultPane
+                tab={tab}
+                session={session}
+                sid={sid}
+                charset={charset}
+                dbUser={dbUser}
+                txOpen={txOpen}
+                logScope={logScope}
+                onLogScope={setLogScope}
+                gridApiRef={gridApiRef}
+                aiUnavailableReason={aiUnavailableReason}
+                patchTab={patchTab}
+                setTabs={setTabs}
+                onRunDerived={runDerivedQuery}
+                onRunExplain={runExplain}
+                onOpenAiAssistant={openAiAssistant}
+                onBeginTx={beginTx}
+                onEndTx={endTx}
+              />
             )}
 
             {/* Bottom status bar: default row-limit control + cap indicator */}
             {session.engine !== 'redis' && (
-            <div className="qtab-statusbar">
-              <span className="qsb-label">Default LIMIT:</span>
-              {LIMIT_CHOICES.map(n => (
-                <button
-                  key={n}
-                  className={`qsb-btn ${defaultLimit === n ? 'active' : ''}`}
-                  title={n === 0 ? 'No automatic limit — full result sets!' : `Cap SELECTs without LIMIT at ${n.toLocaleString()} rows`}
-                  onClick={() => setDefaultLimit(n)}
-                >{n === 0 ? '∞' : n >= 1000 ? `${n / 1000}k` : n}</button>
-              ))}
-              {tab.autoLimited !== null && (
-                <span className="qsb-capped">
-                  ⚠ result capped at {tab.autoLimited.toLocaleString()} (query had no LIMIT)
-                </span>
-              )}
-              <div style={{ flex: 1 }} />
-              {tab.id === activeId && <CursorBadge tabId={tab.id} />}
-              {/* Encoding and line endings belong to the *document*, and every
-                  editor in this class shows them here. Click to convert. */}
-              {tab.id === activeId && tab.file && (
-                <>
-                  <select
-                    className="qsb-select"
-                    value={tab.file.encoding}
-                    title={`Encoding of ${tab.file.path} — changing this re-reads the file`}
-                    onChange={e => void reopenWithEncoding(tab.id, e.target.value)}
-                  >
-                    {encodings.map(en => <option key={en} value={en}>{en}</option>)}
-                  </select>
-                  <select
-                    className="qsb-select"
-                    value={tab.file.eol}
-                    title="Line endings written on save"
-                    onChange={e => patchTab(tab.id, {
-                      file: { ...tab.file!, eol: e.target.value as Eol },
-                    })}
-                  >
-                    <option value="lf">LF</option>
-                    <option value="crlf">CRLF</option>
-                    <option value="cr">CR</option>
-                    <option value="mixed">mixed</option>
-                  </select>
-                </>
-              )}
-              {(diagCounts.errors > 0 || diagCounts.warnings > 0 || diagCounts.infos > 0) && (
-                <span className="qsb-diag" title="live analysis of this buffer — hover a squiggle for the detail">
-                  {diagCounts.errors > 0 && <b className="qsb-diag-err">✖ {diagCounts.errors}</b>}
-                  {diagCounts.warnings > 0 && <b className="qsb-diag-warn">⚠ {diagCounts.warnings}</b>}
-                  {diagCounts.infos > 0 && <b className="qsb-diag-info">ℹ {diagCounts.infos}</b>}
-                </span>
-              )}
-              <span className="qsb-hint">alias: save a query with :1 :2 → run “name val1 val2”</span>
-            </div>
+              <QueryStatusBar
+                tab={tab}
+                isActiveTab={tab.id === activeId}
+                defaultLimit={defaultLimit}
+                onSetDefaultLimit={setDefaultLimit}
+                encodings={encodings}
+                onReopenWithEncoding={(id, enc) => { void reopenWithEncoding(id, enc); }}
+                onChangeEol={(id, eol) => {
+                  const target = tabsRef.current.find(t => t.id === id);
+                  if (target?.file) patchTab(id, { file: { ...target.file, eol } });
+                }}
+                diagCounts={diagCounts}
+              />
             )}
           </div>
         ))}
-
-
       </div>
-      {/* Recovery list. Read by *when*, so the age leads and the label follows. */}
-      {recoverOpen && (
-        <div className="modal-overlay" onClick={() => setRecoverOpen(false)}>
-          <div className="modal" style={{ maxWidth: 560 }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <span className="modal-title">Recover an earlier version</span>
-              <button className="modal-close" onClick={() => setRecoverOpen(false)}>×</button>
-            </div>
-            <div className="recover-body">
-              {snapshots.length === 0 && (
-                <p className="dv-desc" style={{ padding: 16 }}>
-                  No snapshots yet — one is taken every {Math.round(BACKUP_INTERVAL_MS / 60000)} minutes
-                  while a buffer has unsaved text in it.
-                </p>
-              )}
-              {snapshots.map((snap, i) => (
-                <div key={`${snap.at}-${i}`} className="recover-row">
-                  <span className="recover-age">{describeAge(snap.at, Date.now())}</span>
-                  <span className="recover-label" title={snap.path}>{snap.label}</span>
-                  <span className="recover-size">{snap.text.length.toLocaleString()} ch</span>
-                  <button
-                    className="toolbar-btn"
-                    title="Open this version in a new tab — nothing you have now is replaced"
-                    onClick={() => {
-                      const t: QueryTab = {
-                        ...newTab(`${snap.label} @${describeAge(snap.at, Date.now())}`),
-                        sql: snap.text,
-                      };
-                      sqlRefs.current.set(t.id, snap.text);
-                      commitTabs(prev => tabModel.addTab(prev, t).tabs, t.id);
-                      setRecoverOpen(false);
-                    }}
-                  >Open in a new tab</button>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
 
-      {runMenu && (
-        <ContextMenu x={runMenu.x} y={runMenu.y} onClose={() => setRunMenu(null)}>
-          <ContextMenuItem
-            label={`Run script — no result tabs   ${SC.runAllBare}`}
-            onClick={() => {
-              const t = tabsRef.current.find(x => x.id === runMenu.tabId);
-              setRunMenu(null);
-              // Route through the active editor's F9 command so a selection
-              // runs the selection, exactly like the key; the whole buffer is
-              // only the fallback when no editor owns the trigger.
-              if (t) (runBareTriggerRef.current
-                ?? (() => runQuery(liveSql(t), undefined, { noResults: true })))();
-            }}
-          />
-        </ContextMenu>
-      )}
-
-      {tabMenu && (
-        <ContextMenu x={tabMenu.x} y={tabMenu.y} onClose={() => setTabMenu(null)}>
-          <div className="qtab-menu-rename" onClick={() => { setRenaming(tabMenu.id); setTabMenu(null); }}>Rename</div>
-          {/* Read-only is per document, not per connection: this is "let me
-              read production DDL without being able to fat-finger it". */}
-          <ContextMenuItem
-            label={tabsRef.current.find(t => t.id === tabMenu.id)?.readOnly
-              ? '✓ Read-only document' : 'Read-only document'}
-            onClick={() => {
-              const cur = tabsRef.current.find(t => t.id === tabMenu.id)?.readOnly;
-              patchTab(tabMenu.id, { readOnly: !cur });
-              setTabMenu(null);
-            }}
-          />
-          <ContextMenuItem
-            label={showInvisibles ? '✓ Show invisibles' : 'Show invisibles'}
-            onClick={() => { setShowInvisibles(!showInvisibles); setTabMenu(null); }}
-          />
-          <ContextMenuItem
-            label={`Reset zoom (${editorZoom}%)`}
-            onClick={() => { setEditorZoom(100); setTabMenu(null); }}
-          />
-          {/* Ordinary tab-bar behaviour that was simply missing. */}
-          <ContextMenuItem
-            label={tabsRef.current.find(t => t.id === tabMenu.id)?.pinned ? '✓ Pinned' : 'Pin tab'}
-            onClick={() => {
-              const cur = tabsRef.current.find(t => t.id === tabMenu.id)?.pinned;
-              patchTab(tabMenu.id, { pinned: !cur });
-              // Re-sort so a newly pinned tab moves to the front immediately.
-              setTabs(prev => [...prev.filter(t => t.pinned || t.id === tabMenu.id && !cur),
-                               ...prev.filter(t => !(t.pinned || (t.id === tabMenu.id && !cur)))]);
-              setTabMenu(null);
-            }}
-          />
-          <ContextMenuItem
-            label={`Recover an earlier version… (${snapshots.length})`}
-            onClick={() => { setRecoverOpen(true); setTabMenu(null); }}
-          />
-          <ContextMenuItem
-            label="Duplicate tab"
-            onClick={() => {
-              const src = tabsRef.current.find(t => t.id === tabMenu.id);
-              if (!src) { setTabMenu(null); return; }
-              const copy: QueryTab = {
-                ...newTab(`${src.label} copy`),
-                sql: sqlRefs.current.get(src.id) ?? src.sql ?? '',
-                color: src.color,
-                // Deliberately not the file binding: two tabs saving to one
-                // path would race, and the copy is a scratch fork.
-              };
-              sqlRefs.current.set(copy.id, copy.sql);
-              commitTabs(prev => tabModel.addTab(prev, copy).tabs, copy.id);
-              setTabMenu(null);
-            }}
-          />
-          <ContextMenuItem
-            label="Close other tabs"
-            onClick={() => { closeMany(t => t.id !== tabMenu.id); setTabMenu(null); }}
-          />
-          <ContextMenuItem
-            label="Close tabs to the right"
-            onClick={() => {
-              const idx = tabsRef.current.findIndex(t => t.id === tabMenu.id);
-              closeMany((_, i) => i <= idx);
-              setTabMenu(null);
-            }}
-          />
-          {/* The same 16 the connection form offers, so a query tab and its
-              connection can be coloured from one vocabulary. */}
-          <div className="qtab-menu-colors">
-            <button
-              className="qtab-swatch"
-              title="no colour"
-              style={{ background: 'transparent', borderColor: 'var(--border)' }}
-              onClick={() => { patchTab(tabMenu.id, { color: '' }); setTabMenu(null); }}
-            >✕</button>
-            {PALETTE.map(c => (
-              <button
-                key={c}
-                className="qtab-swatch"
-                title={c}
-                style={{ background: c, borderColor: c }}
-                onClick={() => { patchTab(tabMenu.id, { color: c }); setTabMenu(null); }}
-              />
-            ))}
-          </div>
-        </ContextMenu>
-      )}
-
-      {/* `kill …` / `killall` — live process picker at the caret. Never shown
-          behind a panel overlay (the editor isn't visible then). */}
-      {writeAsk && (
-        <Suspense fallback={null}>
-        <WriteConfirm
-          request={writeAsk}
-          onCancel={() => setWriteAsk(null)}
-          onRun={() => {
-            const { sql, tabId, from, noResults } = writeAsk;
-            setWriteAsk(null);
-            // Past the guard: variables still get their prompt.
-            const vars = can(session.engine, 'sqlVariables') ? findVariables(sql, session.engine) : [];
-            if (vars.length > 0) setVarPrompt({ vars, sql, tabId, from, noResults });
-            else executeSql(sql, tabId, from, noResults);
-          }}
-        />
-        </Suspense>
-      )}
-
-      {/* A script paused on a failed statement — the run is blocked on this
-          answer, so it must be resolved exactly once whichever way it closes. */}
-      {scriptAsk && (
-        <Suspense fallback={null}>
-        <ScriptErrorPrompt
-          stmtNo={scriptAsk.stmtNo}
-          total={scriptAsk.total}
-          sql={scriptAsk.sql}
-          error={scriptAsk.error}
-          inTransaction={scriptAsk.inTransaction}
-          savepointed={scriptAsk.savepointed}
-          onChoose={choice => scriptAsk.resolve(choice)}
-        />
-        </Suspense>
-      )}
-
-      {closeAsk && (
-        <CloseTabConfirm
-          tabLabel={closeAsk.tab.label}
-          activities={closeAskActivities}
-          onCancel={() => setCloseAsk(null)}
-          onCloseKeepRunning={() => {
-            const { tab } = closeAsk;
-            const left = closeAskActivities;
-            addLog(session.sessionId, { level: 'info', action: 'TAB',
-              detail: left.length === 0
-                ? `closed “${tab.label}”`
-                : `closed “${tab.label}” — ${left.length} activity(ies) left running: `
-                  + left.map(a => a.label).join(', ') });
-            setCloseAsk(null);
-            forceCloseTab(tab.id);
-          }}
-          onKillAndClose={async () => {
-            const { tab } = closeAsk;
-            const doomed = closeAskActivities;
-            setCloseAsk(null);
-            for (const a of doomed) {
-              try { await a.kill?.(); } catch { /* best-effort: closing anyway */ }
-            }
-            // Stopped for real → drop every activity this tab registered
-            // (a panel's own id too, not just a SQL tab's 'query').
-            clearTabActivities(activityKeyOf(tab));
-            addLog(session.sessionId, { level: doomed.length ? 'warn' : 'info', action: 'TAB',
-              detail: doomed.length === 0
-                ? `closed “${tab.label}” — its work had already finished`
-                : `closed “${tab.label}” and stopped: ${doomed.map(a => a.label
-                  + (a.threads?.length ? ` (threads ${a.threads.map(t => `#${t}`).join(',')})` : '')).join(', ')}` });
-            forceCloseTab(tab.id);
-          }}
-        />
-      )}
-
-      {killCtx && supportsProcesses && activePanel === null && (
-        <Suspense fallback={null}>
-        <KillPicker
-          session={session}
-          trigger={killCtx.trigger}
-          anchor={killCtx.anchor}
-          onInsertIds={text => { killReplaceRef.current?.(text); closeKillPicker(); }}
-          onClose={closeKillPicker}
-        />
-        </Suspense>
-      )}
+      <TabModals
+        session={session}
+        preflight={preflight}
+        onCancelPreflight={() => setPreflight(null)}
+        onRunPreflight={({ sql, tabId, from, noResults }) => {
+          setPreflight(null);
+          // Straight to execution: the pre-flight *is* the confirmation,
+          // and running it again would ask the same question twice.
+          executeSql(sql, tabId, from, noResults);
+        }}
+        varPrompt={varPrompt}
+        onRunVars={handleVarRun}
+        onCancelVars={() => setVarPrompt(null)}
+        peekDdl={peekDdl}
+        onClosePeekDdl={() => setPeekDdl(null)}
+        onInsertSql={sql => insertIntoEditor(sql, focusSqlTab())}
+        traceJson={traceJson}
+        onCloseTrace={() => setTraceJson(null)}
+        aiModal={aiModal}
+        getAiSchemaContext={getAiSchemaContext}
+        onCloseAi={() => setAiModal(null)}
+        recoverOpen={recoverOpen}
+        recoverNow={recoverNow}
+        snapshots={snapshots}
+        onCloseRecover={() => setRecoverOpen(false)}
+        onOpenRecovered={(snap: Snapshot) => {
+          const t: QueryTab = {
+            ...newTab(`${snap.label} @${describeAge(snap.at, Date.now())}`),
+            sql: snap.text,
+          };
+          sqlRefs.current.set(t.id, snap.text);
+          commitTabs(prev => tabModel.addTab(prev, t).tabs, t.id);
+          setRecoverOpen(false);
+        }}
+        runMenu={runMenu}
+        onCloseRunMenu={() => setRunMenu(null)}
+        onRunBareScript={tabId => {
+          const t = tabsRef.current.find(x => x.id === tabId);
+          setRunMenu(null);
+          // Route through the active editor's F9 command so a selection
+          // runs the selection, exactly like the key; the whole buffer is
+          // only the fallback when no editor owns the trigger.
+          if (t) (runBareTriggerRef.current
+            ?? (() => runQuery(liveSql(t), undefined, { noResults: true })))();
+        }}
+        tabMenu={tabMenu}
+        tabMenuTab={tabMenu ? tabs.find(t => t.id === tabMenu.id) : undefined}
+        showInvisibles={showInvisibles}
+        editorZoom={editorZoom}
+        onCloseTabMenu={() => setTabMenu(null)}
+        onStartRename={id => setRenaming(id)}
+        onToggleReadOnly={id => {
+          const cur = tabsRef.current.find(t => t.id === id)?.readOnly;
+          patchTab(id, { readOnly: !cur });
+        }}
+        onToggleInvisibles={() => setShowInvisibles(!showInvisibles)}
+        onResetZoom={() => setEditorZoom(100)}
+        onTogglePin={id => {
+          const cur = tabsRef.current.find(t => t.id === id)?.pinned;
+          patchTab(id, { pinned: !cur });
+          // Re-sort so a newly pinned tab moves to the front immediately.
+          setTabs(prev => [...prev.filter(t => t.pinned || (t.id === id && !cur)),
+                           ...prev.filter(t => !(t.pinned || (t.id === id && !cur)))]);
+        }}
+        onOpenRecover={openRecover}
+        onDuplicateTab={id => {
+          const src = tabsRef.current.find(t => t.id === id);
+          if (!src) return;
+          const copy: QueryTab = {
+            ...newTab(`${src.label} copy`),
+            sql: sqlRefs.current.get(src.id) ?? src.sql ?? '',
+            color: src.color,
+            // Deliberately not the file binding: two tabs saving to one
+            // path would race, and the copy is a scratch fork.
+          };
+          sqlRefs.current.set(copy.id, copy.sql);
+          commitTabs(prev => tabModel.addTab(prev, copy).tabs, copy.id);
+        }}
+        onCloseOtherTabs={id => closeMany(t => t.id !== id)}
+        onCloseTabsToRight={id => {
+          const idx = tabsRef.current.findIndex(t => t.id === id);
+          closeMany((_, i) => i <= idx);
+        }}
+        onSetTabColor={(id, color) => patchTab(id, { color })}
+        writeAsk={writeAsk}
+        onCancelWriteAsk={() => setWriteAsk(null)}
+        onApproveWriteAsk={({ sql, tabId, from, noResults }, vars) => {
+          setWriteAsk(null);
+          // Past the guard: variables still get their prompt.
+          if (vars.length > 0) setVarPrompt({ vars, sql, tabId, from, noResults });
+          else executeSql(sql, tabId, from, noResults);
+        }}
+        scriptAsk={scriptAsk}
+        closeAsk={closeAsk}
+        closeAskActivities={closeAskActivities}
+        onCancelCloseAsk={() => setCloseAsk(null)}
+        onCloseKeepRunning={() => {
+          if (!closeAsk) return;
+          const { tab } = closeAsk;
+          const left = closeAskActivities;
+          addLog(session.sessionId, { level: 'info', action: 'TAB',
+            detail: left.length === 0
+              ? `closed “${tab.label}”`
+              : `closed “${tab.label}” — ${left.length} activity(ies) left running: `
+                + left.map(a => a.label).join(', ') });
+          setCloseAsk(null);
+          forceCloseTab(tab.id);
+        }}
+        onKillAndClose={async () => {
+          if (!closeAsk) return;
+          const { tab } = closeAsk;
+          const doomed = closeAskActivities;
+          setCloseAsk(null);
+          for (const a of doomed) {
+            try { await a.kill?.(); } catch { /* best-effort: closing anyway */ }
+          }
+          // Stopped for real → drop every activity this tab registered
+          // (a panel's own id too, not just a SQL tab's 'query').
+          clearTabActivities(activityKeyOf(tab));
+          addLog(session.sessionId, { level: doomed.length ? 'warn' : 'info', action: 'TAB',
+            detail: doomed.length === 0
+              ? `closed “${tab.label}” — its work had already finished`
+              : `closed “${tab.label}” and stopped: ${doomed.map(a => a.label
+                + (a.threads?.length ? ` (threads ${a.threads.map(t => `#${t}`).join(',')})` : '')).join(', ')}` });
+          forceCloseTab(tab.id);
+        }}
+        killCtx={killCtx}
+        supportsProcesses={supportsProcesses}
+        activePanel={activePanel}
+        onInsertKillIds={text => { killReplaceRef.current?.(text); closeKillPicker(); }}
+        onCloseKillPicker={closeKillPicker}
+      />
     </div>
   );
-}
+});

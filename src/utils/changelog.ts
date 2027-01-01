@@ -31,7 +31,7 @@ export function parseChangelog(md: string): Release[] {
   const out: Release[] = [];
   let current: Release | null = null;
 
-  for (const line of md.split('\n')) {
+  for (const line of md.replace(/\r\n?/g, '\n').split('\n')) {
     const head = HEADING.exec(line);
     if (!head) {
       current?.body.push(line);

@@ -19,7 +19,7 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   clearLog, clearRunLog, formatLog, formatRunLog, messageOf, nowTs, runLine,
-  useRunLog, useSessionLog, type LogEntry,
+  useRunLog, useRunLogCount, useSessionLog, type LogEntry,
 } from '../store/logStore';
 import { toCsv, toJson } from '../utils/exporters';
 import { saveTextAs, copyToClipboard } from '../utils/exportersIo';
@@ -58,10 +58,16 @@ function logToRows(entries: readonly LogEntry[], withConn: boolean): { columns: 
 /** Rows drawn beyond the viewport on each side, so scrolling never flashes. */
 const OVERSCAN = 12;
 
-export const LogView = memo(function LogView({ sid, connectionName, scope, onScope }: Props) {
-  const sessionLog = useSessionLog(sid);
-  const runLog = useRunLog();
-  const shown = scope === 'run' ? runLog : sessionLog;
+/** Isolated counter leaf so viewing a single session never subscribes the log list to `useRunLog()`. */
+const RunLogCount = memo(function RunLogCount() {
+  return <>{useRunLogCount()}</>;
+});
+
+interface BodyProps extends Props {
+  shown: readonly LogEntry[];
+}
+
+const LogViewBody = memo(function LogViewBody({ sid, connectionName, scope, onScope, shown }: BodyProps) {
   const [popup, setPopup] = useState(false);
 
   // ── windowing state ──
@@ -88,11 +94,11 @@ export const LogView = memo(function LogView({ sid, connectionName, scope, onSco
 
   const exportLogAs = useCallback(async (format: 'csv' | 'json') => {
     const isRun = scope === 'run';
-    const { columns, rows } = logToRows(isRun ? runLog : sessionLog, isRun);
+    const { columns, rows } = logToRows(shown, isRun);
     const text = format === 'csv' ? toCsv(columns, rows) : toJson(columns, rows);
     const base = isRun ? 'txui-log-all' : `txui-log-${connectionName}`;
     await saveTextAs(text, `${base}.${format}`, format.toUpperCase(), [format]);
-  }, [scope, runLog, sessionLog, connectionName]);
+  }, [scope, shown, connectionName]);
 
   const exportTxt = useCallback(async () => {
     if (scope === 'run') {
@@ -139,7 +145,7 @@ export const LogView = memo(function LogView({ sid, connectionName, scope, onSco
           className={`toolbar-btn${scope === 'run' ? ' toolbar-btn-on' : ''}`}
           data-tip="Every connection and tab opened since the app started — disconnected ones included"
           onClick={() => onScope('run')}
-        >All ({runLog.length})</button>
+        >All ({scope === 'run' ? shown.length : <RunLogCount />})</button>
         <button className="toolbar-btn" onClick={() => setPopup(true)}>Popup</button>
         <button className="toolbar-btn" onClick={() => copyToClipboard(
           scope === 'run' ? formatRunLog() : formatLog(sid))}>Copy</button>
@@ -215,4 +221,20 @@ export const LogView = memo(function LogView({ sid, connectionName, scope, onSco
       )}
     </div>
   );
+});
+
+const SessionLogReader = memo(function SessionLogReader(props: Props) {
+  const shown = useSessionLog(props.sid);
+  return <LogViewBody {...props} shown={shown} />;
+});
+
+const RunLogReader = memo(function RunLogReader(props: Props) {
+  const shown = useRunLog();
+  return <LogViewBody {...props} shown={shown} />;
+});
+
+export const LogView = memo(function LogView(props: Props) {
+  return props.scope === 'run'
+    ? <RunLogReader {...props} />
+    : <SessionLogReader {...props} />;
 });

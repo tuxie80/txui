@@ -13,6 +13,7 @@ import { errorDisplay } from '../utils/appError';
 import { confirmDialog, promptDialog } from '../utils/appDialog';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
+import { txStatus } from '../api/tauri';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type { TableMeta } from '../types/browser';
 import type { QueryResult } from '../types';
@@ -99,6 +100,12 @@ const SCALES = [
  * server path at all.
  */
 const PG_VERSION_CACHE = new Map<string, number>();
+
+/** Evict a disconnected session's cached PostgreSQL version. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function forgetDataGenPgVersion(sessionId: string): void {
+  PG_VERSION_CACHE.delete(sessionId);
+}
 
 interface Props {
   sessionId: string;
@@ -757,7 +764,7 @@ export function DataGenPanel({ sessionId, engine, environment, readOnly, connect
         // and the undo log grows for the whole run. Refuse rather than quietly
         // do the opposite of what the chunking is for.
         try {
-          const tx = await invoke<{ held: boolean }>('tx_status', { sessionId });
+          const tx = await txStatus(sessionId);
           if (tx?.held) {
             setProgress(null);
             setError('A manual transaction (⛁ TX) is open on this session. Server-side generation '

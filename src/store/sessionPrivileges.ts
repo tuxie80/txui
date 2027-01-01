@@ -14,7 +14,7 @@
  * capability `unknown`, which the UI treats exactly like granted — so a server
  * that refuses the probe loses the greying, not the features.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { QueryResult } from '../types';
 import {
@@ -26,9 +26,37 @@ import type { Privileges } from '../utils/privileges';
 
 const cache = new Map<string, Privileges>();
 const inFlight = new Map<string, Promise<Privileges>>();
-const listeners = new Set<() => void>();
+const epochs = new Map<string, number>();
+let epochSeq = 0;
+const listeners = new Map<string, Set<() => void>>();
+const subscribeFns = new Map<string, (cb: () => void) => () => void>();
+const UNKNOWN: Privileges = unknownPrivileges();
 
-function emit() { listeners.forEach(fn => fn()); }
+function emit(sessionId: string) {
+  listeners.get(sessionId)?.forEach(fn => fn());
+}
+
+// Stable per-session subscribe functions: a fresh identity per render would
+// make useSyncExternalStore tear down and re-add the listener every render.
+function subscribeSession(sessionId: string) {
+  let fn = subscribeFns.get(sessionId);
+  if (!fn) {
+    fn = (cb: () => void) => {
+      let set = listeners.get(sessionId);
+      if (!set) { set = new Set(); listeners.set(sessionId, set); }
+      set.add(cb);
+      return () => {
+        set!.delete(cb);
+        if (set!.size === 0) {
+          listeners.delete(sessionId);
+          subscribeFns.delete(sessionId);
+        }
+      };
+    };
+    subscribeFns.set(sessionId, fn);
+  }
+  return fn;
+}
 
 async function probe(sessionId: string, engine: string): Promise<Privileges> {
   // Only the engines with a privilege model TxUI can read. Redis ACLs,
@@ -64,28 +92,37 @@ async function probe(sessionId: string, engine: string): Promise<Privileges> {
  * probe returns. Safe to call from any number of components.
  */
 export function useSessionPrivileges(sessionId: string, engine: string): Privileges {
-  const [, force] = useState(0);
+  const privs = useSyncExternalStore(
+    subscribeSession(sessionId),
+    () => cache.get(sessionId) ?? UNKNOWN,
+  );
 
   useEffect(() => {
-    const fn = () => force(n => n + 1);
-    listeners.add(fn);
     if (!cache.has(sessionId) && !inFlight.has(sessionId)) {
+      const epoch = ++epochSeq;
+      epochs.set(sessionId, epoch);
       const p = probe(sessionId, engine).then(res => {
+        if (epochs.get(sessionId) !== epoch) return res;
         cache.set(sessionId, res);
         inFlight.delete(sessionId);
-        emit();
+        emit(sessionId);
         return res;
       });
       inFlight.set(sessionId, p);
     }
-    return () => { listeners.delete(fn); };
   }, [sessionId, engine]);
 
-  return cache.get(sessionId) ?? unknownPrivileges();
+  return privs;
 }
 
 /** Drop a session's answer — call on disconnect so a reconnect re-probes. */
 export function forgetPrivileges(sessionId: string): void {
+  epochs.delete(sessionId);
   cache.delete(sessionId);
   inFlight.delete(sessionId);
+  const set = listeners.get(sessionId);
+  if (!set || set.size === 0) {
+    listeners.delete(sessionId);
+    subscribeFns.delete(sessionId);
+  }
 }

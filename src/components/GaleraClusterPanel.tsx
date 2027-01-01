@@ -88,6 +88,7 @@
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
+import type { GaleraNodeEvent, SstLogEvent, LogWatchState } from '../api/tauri';
 import type { ConnectionConfig } from '../types';
 import { ConnectionsStore } from '../store/connections';
 import { clearGaleraAdhoc, getGaleraAdhoc } from '../store/galeraAdhoc';
@@ -116,7 +117,6 @@ import { quorumSummary, quorumFinding } from '../utils/galeraQuorum';
 import { normalizeHostPort, splitHostPort } from '../utils/galeraDiscover';
 import {
   parseSstLogLine, summarizeSstLog,
-  type SstLogSignal, type SstLogSummary,
 } from '../utils/galeraSstLog';
 import {
   buildProcessTable, groupHeader, timeLevel, normalizeInfo, killableRow,
@@ -148,12 +148,6 @@ interface Props {
   onClose: () => void;
 }
 
-type GaleraNodeEvent =
-  | { type: 'node'; connection_id: string; connection_name: string; ok: boolean;
-      error: string | null; status_rows: [string, string][]; variable_rows: [string, string][];
-      elapsed_ms: number }
-  | { type: 'done'; nodes: number; ok_count: number; total_ms: number };
-
 type ConsistencyEvent =
   | { type: 'node'; connection_id: string; connection_name: string; ok: boolean;
       error: string | null; row_estimate: number | null; sampled_rows: number;
@@ -164,29 +158,6 @@ type GaleraProcessEvent =
   | { type: 'node'; connection_id: string; connection_name: string; ok: boolean;
       error: string | null; columns: string[]; rows: string[][]; elapsed_ms: number }
   | { type: 'done'; nodes: number; ok_count: number; total_ms: number };
-
-/** Wire shape of `galera_cluster_sst_tail`'s Channel — mirrors SstLogEvent in
- *  src-tauri/src/commands/galera.rs. */
-type SstLogEvent =
-  | { type: 'started'; path: string }
-  | { type: 'line'; line: string }
-  | { type: 'note'; message: string }
-  | { type: 'ended'; reason: string };
-
-/** One node's running log tail: raw recent lines for the mini view, the
- *  parsed signal window (capped — summarizeSstLog re-folds it per line) and
- *  the folded summary the card renders from. The same 6-field shape
- *  GaleraClusterView's LogWatchState uses (extracting it into a shared module
- *  is a deliberately deferred follow-up). */
-interface LogWatchState {
-  path: string | null;
-  signals: SstLogSignal[];
-  summary: SstLogSummary | null;
-  recent: string[];
-  notes: string[];
-  /** Set by the terminal `ended` event or a rejected invoke. */
-  ended: string | null;
-}
 
 /** Cap on retained signals — an SST can print for minutes at 5 lines/s. */
 const LOGWATCH_KEEP = 500;

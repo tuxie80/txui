@@ -45,7 +45,7 @@ export default defineConfig({
         // 500 kB warning line and lets the webview fetch them in parallel
         // with the app shell. Load behavior is unchanged — both are static
         // entry imports.
-        advancedChunks: {
+        codeSplitting: {
           groups: [
             { name: 'react-vendor', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
           ],

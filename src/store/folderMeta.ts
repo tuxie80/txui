@@ -54,16 +54,19 @@ function persist() {
  * The migration only fills gaps — a value already in the backend wins — so
  * re-running it can never resurrect something that was deleted.
  */
-export async function hydrateFolderMeta(): Promise<void> {
-  if (hydrated) return;
-  hydrated = true;
+export async function hydrateFolderMeta(forceOrOpts: boolean | { force?: boolean } = false): Promise<void> {
+  const force = typeof forceOrOpts === 'boolean' ? forceOrOpts : Boolean(forceOrOpts.force);
+  if (hydrated && !force) return;
 
   let stored: FolderStore = {};
+  let loadedFromBackend = false;
   try {
     stored = (await invoke<FolderStore | null>('list_folder_meta')) ?? {};
+    loadedFromBackend = true;
   } catch {
     stored = {};
   }
+  if (loadedFromBackend) hydrated = true;
   let legacy: FolderStore = {};
   try {
     legacy = JSON.parse(localStorage.getItem(LEGACY_KEY) ?? '{}');
@@ -77,7 +80,7 @@ export async function hydrateFolderMeta(): Promise<void> {
   // Only write back when the migration actually added something, so a normal
   // startup does not touch the file — and a sealed vault is not re-encrypted
   // for nothing.
-  if (Object.keys(legacy).some(k => !(k in stored))) {
+  if (loadedFromBackend && Object.keys(legacy).some(k => !(k in stored))) {
     invoke('save_folder_meta', { folders: cache })
       .then(() => { try { localStorage.removeItem(LEGACY_KEY); } catch { /* quota */ } })
       .catch(() => { /* keep the legacy copy until it lands */ });
@@ -126,9 +129,15 @@ export function renamePaths(store: FolderStore, from: string, to: string): Folde
   return { ...rest, ...moved };
 }
 
+function subscribe(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+function getSnapshot(): FolderStore {
+  return snapshot;
+}
+
 export function useFolderMetaStore(): FolderStore {
-  return useSyncExternalStore(
-    cb => { listeners.add(cb); return () => listeners.delete(cb); },
-    () => snapshot,
-  );
+  return useSyncExternalStore(subscribe, getSnapshot);
 }

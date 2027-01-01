@@ -257,6 +257,8 @@ export function clearLog(sessionId: string) {
 /** Clear the joined run log. Deliberately separate: clearing one connection's
  *  log must not erase the record of everything else that was happening. */
 export function clearRunLog(): void {
+  clearTimeout(persistTimer);
+  persistTimer = 0;
   runLog.length = 0;
   emitRun();
   // Clearing means clearing: leaving the mirror behind would resurrect it all
@@ -268,15 +270,18 @@ export function clearRunLog(): void {
  * Forget a session's own bucket — on disconnect.
  *
  * The run log is untouched **on purpose**: the connection you just closed is
- * the one you are about to want to read. Its label is kept too, so an export
- * still names it.
+ * the one you are about to want to read. Every run-log entry already stamped
+ * its `label` at write time, so evicting `labels` here prevents unbounded
+ * growth without affecting historical exports.
  */
 export function dropLog(sessionId: string) {
   logs.delete(sessionId);
   versions.delete(sessionId);
+  sessionSnapshots.delete(sessionId);
   listeners.delete(sessionId);
   subscribeFns.delete(sessionId);
   sinks.delete(sessionId);
+  labels.delete(sessionId);
 }
 
 /** Canonical plain-text rendering (chronological, oldest first) for copy/export. */
@@ -320,14 +325,33 @@ export function runLogEntries(): readonly LogEntry[] {
   return runLog;
 }
 
+let runSnapshot: readonly LogEntry[] = EMPTY;
+let runSnapshotVersion = -1;
+function getRunSnapshot(): readonly LogEntry[] {
+  if (runSnapshotVersion !== runVersion) {
+    runSnapshot = runLog.length > 0 ? runLog.slice() : EMPTY;
+    runSnapshotVersion = runVersion;
+  }
+  return runSnapshot;
+}
+
+function getRunLogCount(): number {
+  return runLog.length;
+}
+
 /**
- * The joined log of every session this run. The returned array is the live
- * internal buffer — treat it as read-only; a new version number (not a new
- * array identity) is what signals the change.
+ * The joined log of every session this run. Returns an immutable snapshot
+ * array cached per version (created lazily on React reads, never per `addLog`),
+ * so downstream `React.memo`/`useMemo` sees a fresh reference when entries
+ * mutate while non-React appends stay zero-copy.
  */
 export function useRunLog(): readonly LogEntry[] {
-  useSyncExternalStore(subscribeRunLog, () => runVersion);
-  return runLog;
+  return useSyncExternalStore(subscribeRunLog, getRunSnapshot);
+}
+
+/** Entry count of the joined run log — re-renders only when the count moves. */
+export function useRunLogCount(): number {
+  return useSyncExternalStore(subscribeRunLog, getRunLogCount);
 }
 
 // Stable per-session subscribe functions: a fresh identity per render would
@@ -347,10 +371,20 @@ function subscribeSession(sessionId: string) {
   return fn;
 }
 
-/** Live read-only view of one session's log — same contract as useRunLog. */
+const sessionSnapshots = new Map<string, { version: number; snap: readonly LogEntry[] }>();
+function getSessionSnapshot(sessionId: string): readonly LogEntry[] {
+  const v = versions.get(sessionId) ?? 0;
+  const cached = sessionSnapshots.get(sessionId);
+  if (cached && cached.version === v) return cached.snap;
+  const arr = logs.get(sessionId);
+  const snap = arr && arr.length > 0 ? arr.slice() : EMPTY;
+  sessionSnapshots.set(sessionId, { version: v, snap });
+  return snap;
+}
+
+/** Live read-only snapshot of one session's log — same contract as useRunLog. */
 export function useSessionLog(sessionId: string): readonly LogEntry[] {
-  useSyncExternalStore(subscribeSession(sessionId), () => versions.get(sessionId) ?? 0);
-  return logs.get(sessionId) ?? EMPTY;
+  return useSyncExternalStore(subscribeSession(sessionId), () => getSessionSnapshot(sessionId));
 }
 
 /** Entry count of one session's log — re-renders only when the count moves. */

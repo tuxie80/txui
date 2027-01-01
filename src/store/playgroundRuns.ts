@@ -113,6 +113,7 @@ export function stopSessionRuns(sessionId: string) {
   runs.delete(sessionId);
   snapshots.delete(sessionId);
   listeners.delete(sessionId);
+  subscribeFns.delete(sessionId);
 }
 
 /** Forget a finished run (the panel's "clear" — never touches the server). */
@@ -123,14 +124,26 @@ export function clearRun(sessionId: string) {
   emit(sessionId);
 }
 
-export function usePlaygroundRun(sessionId: string): PlaygroundRun | null {
-  return useSyncExternalStore(
-    cb => {
+// Stable per-session subscribe functions: a fresh identity per render would
+// make useSyncExternalStore tear down and re-add the listener every render.
+const subscribeFns = new Map<string, (cb: () => void) => () => void>();
+function subscribeSession(sessionId: string) {
+  let fn = subscribeFns.get(sessionId);
+  if (!fn) {
+    fn = (cb: () => void) => {
       let set = listeners.get(sessionId);
       if (!set) { set = new Set(); listeners.set(sessionId, set); }
       set.add(cb);
       return () => { set!.delete(cb); };
-    },
+    };
+    subscribeFns.set(sessionId, fn);
+  }
+  return fn;
+}
+
+export function usePlaygroundRun(sessionId: string): PlaygroundRun | null {
+  return useSyncExternalStore(
+    subscribeSession(sessionId),
     () => {
       if (!snapshots.has(sessionId)) snapshots.set(sessionId, runs.get(sessionId) ?? null);
       return snapshots.get(sessionId) ?? null;

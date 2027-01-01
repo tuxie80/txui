@@ -14,7 +14,7 @@
  * state survives nothing else because it means nothing else — LOAD is
  * session-local by definition.
  */
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { errorDisplay } from '../utils/appError';
 import { addLog } from './logStore';
@@ -42,23 +42,46 @@ interface SpatialEnableResult {
 }
 
 const states = new Map<string, DuckdbSpatialState>();
-const listeners = new Set<() => void>();
+const listeners = new Map<string, Set<() => void>>();
+const subscribeFns = new Map<string, (cb: () => void) => () => void>();
+const OFF: DuckdbSpatialState = { status: 'off' };
 
-function emit() { listeners.forEach(fn => fn()); }
+function emit(sessionId: string) {
+  listeners.get(sessionId)?.forEach(fn => fn());
+}
+
+// Stable per-session subscribe functions: a fresh identity per render would
+// make useSyncExternalStore tear down and re-add the listener every render.
+function subscribeSession(sessionId: string) {
+  let fn = subscribeFns.get(sessionId);
+  if (!fn) {
+    fn = (cb: () => void) => {
+      let set = listeners.get(sessionId);
+      if (!set) { set = new Set(); listeners.set(sessionId, set); }
+      set.add(cb);
+      return () => {
+        set!.delete(cb);
+        if (set!.size === 0) {
+          listeners.delete(sessionId);
+          subscribeFns.delete(sessionId);
+        }
+      };
+    };
+    subscribeFns.set(sessionId, fn);
+  }
+  return fn;
+}
 
 export function duckdbSpatialState(sessionId: string): DuckdbSpatialState {
-  return states.get(sessionId) ?? { status: 'off' };
+  return states.get(sessionId) ?? OFF;
 }
 
 /** The session's spatial state; re-renders when it changes. */
 export function useDuckdbSpatial(sessionId: string): DuckdbSpatialState {
-  const [, force] = useState(0);
-  useEffect(() => {
-    const fn = () => force(n => n + 1);
-    listeners.add(fn);
-    return () => { listeners.delete(fn); };
-  }, [sessionId]);
-  return duckdbSpatialState(sessionId);
+  return useSyncExternalStore(
+    subscribeSession(sessionId),
+    () => duckdbSpatialState(sessionId),
+  );
 }
 
 /**
@@ -70,7 +93,7 @@ export async function enableDuckdbSpatial(sessionId: string, label: string): Pro
   const cur = duckdbSpatialState(sessionId);
   if (cur.status === 'on' || cur.status === 'enabling') return;
   states.set(sessionId, { status: 'enabling' });
-  emit();
+  emit(sessionId);
   addLog(sessionId, {
     level: 'info', action: 'SPATIAL',
     detail: 'LOAD spatial — installing the DuckDB spatial extension if needed (one-time download)',
@@ -102,11 +125,16 @@ export async function enableDuckdbSpatial(sessionId: string, label: string): Pro
       line: `Spatial extension could not be enabled: ${reason}`,
     });
   }
-  emit();
+  emit(sessionId);
 }
 
 /** Drop a session's state — call on disconnect so a reconnect starts fresh. */
 export function forgetDuckdbSpatial(sessionId: string): void {
   states.delete(sessionId);
-  emit();
+  emit(sessionId);
+  const set = listeners.get(sessionId);
+  if (!set || set.size === 0) {
+    listeners.delete(sessionId);
+    subscribeFns.delete(sessionId);
+  }
 }

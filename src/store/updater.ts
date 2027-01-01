@@ -63,12 +63,18 @@ function emit() {
 function set(s: UpdaterState) { state = s; emit(); }
 function setMajor(info: UpdateInfo | null) { majorCandidate = info; }
 
+function subscribe(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+function getView(): UpdaterView {
+  return view;
+}
+
 export function getUpdaterState(): UpdaterState { return state; }
 export function useUpdater(): UpdaterView {
-  return useSyncExternalStore(
-    cb => { listeners.add(cb); return () => { listeners.delete(cb); }; },
-    () => view,
-  );
+  return useSyncExternalStore(subscribe, getView);
 }
 
 export type CheckOutcome =

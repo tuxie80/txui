@@ -506,7 +506,7 @@ interface Props {
   onCollapse?:    () => void;
 }
 
-export function SchemaTree({ session, refreshKey, onInsertText, onBrowseTable, onCollapse }: Props) {
+export const SchemaTree = memo(function SchemaTree({ session, refreshKey, onInsertText, onBrowseTable, onCollapse }: Props) {
   const [roots, dispatch] = useReducer(applyAction, []);
   // Key of the root list that finished loading — the root is "loading" whenever
   // the current session/refreshKey has no completed load yet (derived, so the
@@ -1793,4 +1793,4 @@ export function SchemaTree({ session, refreshKey, onInsertText, onBrowseTable, o
       )}
     </div>
   );
-}
+});

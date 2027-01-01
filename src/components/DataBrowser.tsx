@@ -7,6 +7,7 @@
 import { errorDisplay } from '../utils/appError';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { txStatus } from '../api/tauri';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type { QueryResult } from '../types';
 import type { FilterClause, SortClause, TableMeta } from '../types/browser';
@@ -193,7 +194,7 @@ export function DataBrowser({
       // Whether the emitted SQL behaves as a reviewable transaction or as an
       // immediate write depends on the session's mode — so ask, and let the
       // header say the truth. (A pinned connection = autocommit-off or ⛁ TX.)
-      const tx = await invoke<{ held: boolean }>('tx_status', { sessionId }).catch(() => ({ held: false }));
+      const tx = await txStatus(sessionId).catch(() => ({ held: false }));
       const block = assembleEditSql(buildEditSql(set, engine), tx.held);
       if (block) emitSql(block);
     } catch (e) { setError(errorDisplay(e)); }

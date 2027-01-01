@@ -115,12 +115,18 @@ export function getAllActivities(): { key: string; sessionId: string; activity: 
   return out;
 }
 
+function subscribe(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+function getVersion(): number {
+  return version;
+}
+
 /** Re-render on any registry change (the tab bar shows a ⟳ per busy tab). */
 export function useActivityVersion(): number {
-  return useSyncExternalStore(
-    cb => { listeners.add(cb); return () => { listeners.delete(cb); }; },
-    () => version,
-  );
+  return useSyncExternalStore(subscribe, getVersion);
 }
 
 /**
