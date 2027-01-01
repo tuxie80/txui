@@ -41,12 +41,21 @@ pub enum ListenEvent {
 }
 
 /// Running listeners, keyed by the token the frontend generated. The session
-/// id rides along so a connection close can abort every listener it owns.
+/// id rides along so a connection close can abort every listener it owns, and
+/// `id` uniquely identifies this task instance so an early exit never removes
+/// a newer replacement stored under the same token.
 pub struct ListenerEntry {
+    pub id: u64,
     pub session_id: Uuid,
     pub handle: tokio::task::JoinHandle<()>,
 }
 pub type ListenerMap = Arc<RwLock<HashMap<String, ListenerEntry>>>;
+
+static NEXT_LISTENER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_listener_id() -> u64 {
+    NEXT_LISTENER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Abort every listener belonging to a session (connection close). Aborted,
 /// not awaited: the point is to release the pinned connection, not to wait
@@ -74,10 +83,17 @@ pub async fn abort_session_listeners(map: &ListenerMap, session_id: Uuid) {
 /// the aborted task is cancelled at its current await, so its exit path never
 /// runs and cannot touch the replacement.
 async fn replace_listener(map: &ListenerMap, token: String, entry: ListenerEntry) {
-    if let Some(prev) = map.write().await.remove(&token) {
+    let mut guard = map.write().await;
+    if let Some(prev) = guard.remove(&token) {
         prev.handle.abort();
     }
-    map.write().await.insert(token, entry);
+    guard.insert(token, entry);
+}
+
+fn prefix_sqlx_error(prefix: &str, err: sqlx::Error) -> AppError {
+    let mut ae = AppError::from(err);
+    ae.message = format!("{prefix}: {}", ae.message);
+    ae
 }
 
 fn now_ms() -> i64 {
@@ -115,16 +131,17 @@ pub async fn pg_listen_start(
 
     let mut listener = sqlx::postgres::PgListener::connect_with(pool)
         .await
-        .map_err(|e| AppError::bad_request(format!("could not open a listening connection: {e}")))?;
+        .map_err(|e| prefix_sqlx_error("could not open a listening connection", e))?;
     let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
     listener.listen_all(refs)
         .await
-        .map_err(|e| AppError::bad_request(format!("LISTEN failed: {e}")))?;
+        .map_err(|e| prefix_sqlx_error("LISTEN failed", e))?;
 
     let _ = on_event.send(ListenEvent::Listening { channels: channels.clone() });
 
     let listeners = state.pg_listeners.clone();
     let key = token.clone();
+    let listener_id = next_listener_id();
     let handle = tokio::spawn(async move {
         loop {
             match listener.recv().await {
@@ -146,10 +163,17 @@ pub async fn pg_listen_start(
                 }
             }
         }
-        listeners.write().await.remove(&key);
+        let mut guard = listeners.write().await;
+        if guard.get(&key).is_some_and(|e| e.id == listener_id) {
+            guard.remove(&key);
+        }
     });
 
-    replace_listener(&state.pg_listeners, token, ListenerEntry { session_id, handle }).await;
+    replace_listener(
+        &state.pg_listeners,
+        token,
+        ListenerEntry { id: listener_id, session_id, handle },
+    ).await;
     Ok(())
 }
 
@@ -202,7 +226,7 @@ async fn pg_notify_inner(
         .bind(&payload)
         .execute(pool)
         .await
-        .map_err(|e| AppError::bad_request(format!("NOTIFY failed: {e}")))?;
+        .map_err(|e| prefix_sqlx_error("NOTIFY failed", e))?;
     Ok(())
 }
 
@@ -222,18 +246,23 @@ mod tests {
 
         // The old listener, shaped like the real task: wait forever, then on
         // exit remove its key — the tail that used to eat the replacement.
+        let old_id = next_listener_id();
         let m2 = map.clone();
         let old = tokio::spawn(async move {
             std::future::pending::<()>().await;
-            m2.write().await.remove("tok");
+            let mut guard = m2.write().await;
+            if guard.get("tok").is_some_and(|e| e.id == old_id) {
+                guard.remove("tok");
+            }
         });
         let old_handle = old.abort_handle();
-        replace_listener(&map, "tok".into(), ListenerEntry { session_id: sid, handle: old }).await;
+        replace_listener(&map, "tok".into(), ListenerEntry { id: old_id, session_id: sid, handle: old }).await;
 
         // A restart under the same token.
+        let new_id = next_listener_id();
         let new = tokio::spawn(std::future::pending::<()>());
         let new_handle = new.abort_handle();
-        replace_listener(&map, "tok".into(), ListenerEntry { session_id: sid, handle: new }).await;
+        replace_listener(&map, "tok".into(), ListenerEntry { id: new_id, session_id: sid, handle: new }).await;
 
         // Give the aborted task the chance to (wrongly) run its exit path.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -259,6 +288,21 @@ mod tests {
         let err = pg_notify_inner(sid, "events".into(), "hello".into(), &state).await.unwrap_err();
         assert_eq!(err.code, crate::apperror::ErrorCode::GuardRefused);
         assert!(err.message.contains("read-only"));
+    }
+
+    #[tokio::test]
+    async fn prefix_sqlx_error_preserves_structured_db_code_and_sqlstate() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let sqlx_err = sqlx::query("SELECT * FROM no_such_table")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        let err = prefix_sqlx_error("NOTIFY failed", sqlx_err);
+        pool.close().await;
+        assert!(err.message.starts_with("NOTIFY failed: "), "{}", err.message);
+        assert!(err.db_code.is_some(), "db_code must survive prefixing");
+        assert!(err.sqlstate.is_some(), "sqlstate must survive prefixing");
+        assert_ne!(err.code, crate::apperror::ErrorCode::BadRequest);
     }
 }
 

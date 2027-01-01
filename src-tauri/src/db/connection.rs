@@ -482,7 +482,7 @@ pub async fn execute_query(
             kills.write().await.remove(cancel_key);
             r
         }
-        LiveSession::Redis(mgr, _) => redis::execute(mgr.clone(), sql).await,
+        LiveSession::Redis(mgr, _) => redis::execute_capped(mgr.clone(), sql, max_rows).await,
         LiveSession::Clickhouse(s) => {
             // A `query_id` chosen here is the only handle a cancel will have:
             // the HTTP request carries no connection to signal, so without it

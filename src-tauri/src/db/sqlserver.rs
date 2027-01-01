@@ -327,6 +327,36 @@ pub(crate) async fn aux_connect(session: &SqlServerSession) -> Result<MsClient> 
     connect(&session.cfg).await
 }
 
+/// Run a read-only statement on a dedicated auxiliary connection alongside its
+/// own `@@SPID`, bypassing the session's main mutex (used by the Processes
+/// panel so polling never freezes behind a long-running query).
+pub(crate) async fn execute_aux_with_spid(
+    session: &SqlServerSession,
+    sql: &str,
+) -> Result<(u64, QueryResult)> {
+    let mut aux = aux_connect(session).await?;
+    let spid_start = Instant::now();
+    let spid_stream = aux.simple_query("SELECT @@SPID").await.map_err(ms_error)?;
+    let (spid_sets, spid_first, spid_trunc) =
+        collect_stream(spid_stream, &spid_start, Some(1)).await?;
+    let spid_res = result_from_sets(spid_sets, &spid_start, spid_first, spid_trunc);
+    let spid = spid_res
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().map(|n| n.max(0) as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .unwrap_or(0);
+
+    let start = Instant::now();
+    let stream = aux.simple_query(sql).await.map_err(ms_error)?;
+    let (sets, first_row_ms, truncated) = collect_stream(stream, &start, None).await?;
+    Ok((spid, result_from_sets(sets, &start, first_row_ms, truncated)))
+}
+
 /// `SELECT @@VERSION` from an AUXILIARY connection — the probe behind the
 /// sidebar's latency ping. The session's one client is mutexed and may be
 /// held for the whole length of a user query; asking through it made a 30 s
@@ -749,13 +779,24 @@ pub async fn explain_xml(
         ("SET SHOWPLAN_XML ON", "SET SHOWPLAN_XML OFF")
     };
 
-    execute(session, on).await?;
-    let planned = plan_sets(session, sql).await;
-    // Reset first, report second — an error must not leave the session
-    // planning instead of running.
-    let reset = execute(session, off).await;
+    // Run on a dedicated auxiliary connection so SHOWPLAN_XML / STATISTICS XML
+    // session state can never interleave with concurrent queries on the main
+    // connection or leak if this explain is cancelled mid-flight.
+    let mut aux = aux_connect(session).await?;
+    let start = Instant::now();
+    let on_stream = aux.simple_query(on).await.map_err(ms_error)?;
+    let _ = collect_stream(on_stream, &start, None).await?;
+
+    let planned = match aux.simple_query(sql).await {
+        Ok(stream) => collect_stream(stream, &start, None)
+            .await
+            .map(|(sets, _, _)| sets.into_iter().map(|(_, rows)| rows).collect::<Vec<Vec<Row>>>()),
+        Err(e) => Err(ms_error(e)),
+    };
+    if let Ok(off_stream) = aux.simple_query(off).await {
+        let _ = collect_stream(off_stream, &start, None).await;
+    }
     let sets = planned?;
-    reset?;
 
     sets.iter()
         .flatten()
@@ -766,15 +807,6 @@ pub async fn explain_xml(
         .ok_or_else(|| anyhow!(
             "{on} returned no plan — the statement compiled to nothing, or it is not \
              a statement SQL Server plans"))
-}
-
-/// Every result set's rows, shaped for the XML search in `explain_xml`.
-async fn plan_sets(session: &SqlServerSession, sql: &str) -> Result<Vec<Vec<Row>>> {
-    let start = Instant::now();
-    let mut client = session.client.lock().await;
-    let stream = client.simple_query(sql).await.map_err(ms_error)?;
-    let (sets, _, _) = collect_stream(stream, &start, None).await?;
-    Ok(sets.into_iter().map(|(_, rows)| rows).collect())
 }
 
 // ── Metadata ─────────────────────────────────────────────────────────────────
@@ -807,6 +839,23 @@ async fn catalog_query(
     let param_refs: Vec<&dyn tiberius::ToSql> =
         params.iter().map(|p| p as &dyn tiberius::ToSql).collect();
     let mut client = session.client.lock().await;
+    match client.query(sql, &param_refs).await {
+        Ok(stream) => {
+            let (sets, first_row_ms, truncated) = collect_stream(stream, &start, None).await?;
+            return Ok(result_from_sets(sets, &start, first_row_ms, truncated));
+        }
+        Err(e) if is_connection_dead(&e) => {}
+        Err(e) => return Err(ms_error(e)),
+    }
+
+    let was_in_tx = session.in_tx.swap(false, std::sync::atomic::Ordering::SeqCst);
+    *client = connect(&session.cfg).await
+        .map_err(|re| anyhow!("connection lost and could not be reopened: {re}"))?;
+    if was_in_tx {
+        bail!("the connection dropped while a transaction was open, so the server \
+               rolled it back — reconnect succeeded, but the catalog query was not \
+               retried silently while a transaction was active");
+    }
     let stream = client.query(sql, &param_refs).await.map_err(ms_error)?;
     let (sets, first_row_ms, truncated) = collect_stream(stream, &start, None).await?;
     Ok(result_from_sets(sets, &start, first_row_ms, truncated))

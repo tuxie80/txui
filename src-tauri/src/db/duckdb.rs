@@ -88,7 +88,7 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn quack_open_command(config: &QuackConfig) -> Result<String> {
+fn quack_open_command(config: &QuackConfig) -> Result<(String, String)> {
     let endpoint = quack_endpoint(&config.endpoint)?;
     if config.token.is_empty() {
         return Err(anyhow!(
@@ -99,11 +99,13 @@ fn quack_open_command(config: &QuackConfig) -> Result<String> {
     if let Some(fingerprint) = &config.ssl_fingerprint {
         options.push(format!("ssl_fingerprint {}", sql_literal(fingerprint)));
     }
-    Ok(format!(
-        "ATTACH {} AS {QUACK_ALIAS} ({}); USE {QUACK_ALIAS}",
+    let attach = format!(
+        "ATTACH {} AS {QUACK_ALIAS} ({})",
         sql_literal(&endpoint),
         options.join(", "),
-    ))
+    );
+    let use_catalog = format!("USE {QUACK_ALIAS}");
+    Ok((attach, use_catalog))
 }
 
 fn quack_error(error: impl std::fmt::Display, token: &str) -> anyhow::Error {
@@ -158,10 +160,9 @@ fn open_quack_blocking(config: &QuackConfig) -> Result<duckdb::Connection> {
         conn.execute_batch("LOAD quack")
             .map_err(|e| quack_error(e, &config.token))?;
     }
-    let sql = quack_open_command(config)?;
-    let (attach, use_catalog) = sql.split_once("; ").expect("ATTACH and USE");
-    conn.execute_batch(attach).map_err(|e| quack_error(e, &config.token))?;
-    conn.execute_batch(use_catalog).map_err(|e| quack_error(e, &config.token))?;
+    let (attach, use_catalog) = quack_open_command(config)?;
+    conn.execute_batch(&attach).map_err(|e| quack_error(e, &config.token))?;
+    conn.execute_batch(&use_catalog).map_err(|e| quack_error(e, &config.token))?;
     Ok(conn)
 }
 
@@ -396,8 +397,9 @@ pub async fn ping(session: &DuckDbSession) -> PingResult {
 ///
 /// Same single-pass shape as the other engines: result sets are collected,
 /// write statements contribute their `rows_changed`, and a statement never
-/// runs twice. With several result-producing statements the rows are
-/// concatenated — parity with the SQLite driver's `fetch_many` behaviour.
+/// runs twice. With several result-producing statements, the first result set
+/// is returned at the top level and subsequent sets in `result_sets` — parity
+/// with MySQL/PostgreSQL/SQLite/SQL Server.
 pub async fn execute(session: &DuckDbSession, sql: &str) -> Result<QueryResult> {
     execute_capped(session, sql, None).await
 }
@@ -445,14 +447,14 @@ fn run(conn: &duckdb::Connection, sql: &str, params: &[String], max_rows: Option
     let start = Instant::now();
     let statements = split_statements(sql);
 
-    let mut columns: Vec<ColumnInfo> = Vec::new();
-    let mut rows: Vec<Row> = Vec::new();
-    let mut saw_result_set = false;
+    let mut sets: Vec<(Vec<ColumnInfo>, Vec<Row>)> = Vec::new();
+    let mut total_rows = 0usize;
     let mut affected: u64 = 0;
     let mut saw_write = false;
     let mut first_row_ms: Option<u64> = None;
+    let mut total_bytes = 0usize;
     let mut truncated = false;
-    // Remaining row budget for the next result set (None = unlimited).
+    // Remaining row budget across all result sets (None = unlimited).
     let budget = |rows_so_far: usize| max_rows.map(|cap| cap.saturating_sub(rows_so_far));
 
     for (sql, is_write) in &statements {
@@ -460,17 +462,23 @@ fn run(conn: &duckdb::Connection, sql: &str, params: &[String], max_rows: Option
         if !params.is_empty() {
             // Parameterised form: `query` = execute + row iterator in one.
             let mut rows_it = stmt.query(duckdb::params_from_iter(params.iter()))?;
-            let (cols, data, t_first, cut) = collect_rows(&mut rows_it, &start, budget(rows.len()), &logical_types)?;
+            let (cols, data, t_first, cut) = collect_rows(
+                &mut rows_it,
+                &start,
+                budget(total_rows),
+                &mut total_bytes,
+                &logical_types,
+            )?;
             truncated |= cut;
             if !cols.is_empty() {
-                saw_result_set = true;
-                if columns.is_empty() {
-                    columns = cols;
-                }
                 if first_row_ms.is_none() {
                     first_row_ms = t_first;
                 }
-                rows.extend(data);
+                total_rows += data.len();
+                sets.push((cols, data));
+            }
+            if truncated {
+                break;
             }
             continue;
         }
@@ -482,37 +490,74 @@ fn run(conn: &duckdb::Connection, sql: &str, params: &[String], max_rows: Option
         }
 
         let mut rows_it = stmt.raw_query();
-        let (cols, data, t_first, cut) = collect_rows(&mut rows_it, &start, budget(rows.len()), &logical_types)?;
+        let (cols, data, t_first, cut) = collect_rows(
+            &mut rows_it,
+            &start,
+            budget(total_rows),
+            &mut total_bytes,
+            &logical_types,
+        )?;
         truncated |= cut;
-        if !cols.is_empty() {
-            saw_result_set = true;
-            if columns.is_empty() {
-                columns = cols;
-            }
+        // DDL statements in DuckDB can return either zero columns or an empty
+        // single `Count` column. Treat those as writes rather than pushing a
+        // spurious empty `Count` result set ahead of subsequent SELECTs.
+        let is_empty_ddl_count = data.is_empty()
+            && !cut
+            && cols.len() == 1
+            && cols[0].name == "Count"
+            && crate::sqlguard::is_write_for(Some(Engine::Duckdb), sql)
+            && !sql.to_ascii_uppercase().contains("RETURNING");
+        if !cols.is_empty() && !is_empty_ddl_count {
             if first_row_ms.is_none() {
                 first_row_ms = t_first;
             }
-            rows.extend(data);
+            total_rows += data.len();
+            sets.push((cols, data));
         } else {
-            // Genuinely columnless (PRAGMA statements that set, …): the
+            // Genuinely columnless (PRAGMA statements that set, DDL, …): the
             // changed-row count is all there is to report.
             saw_write = true;
             affected += changed as u64;
+        }
+        if truncated {
+            break;
         }
     }
 
     let total_ms = start.elapsed().as_millis() as u64;
     let execution_ms = first_row_ms.unwrap_or(total_ms);
-    Ok(QueryResult { result_sets: vec![],
-        columns,
-        rows,
+    let fetch_ms = total_ms.saturating_sub(execution_ms);
+    let mut result_sets: Vec<QueryResult> = sets
+        .into_iter()
+        .filter(|(cols, _)| !cols.is_empty())
+        .map(|(columns, rows)| QueryResult {
+            result_sets: vec![],
+            columns,
+            rows,
+            rows_affected: None,
+            execution_ms,
+            fetch_ms,
+            warnings: vec![],
+            truncated,
+            geo_bbox: None,
+        })
+        .collect();
+    if !result_sets.is_empty() {
+        let mut first = result_sets.remove(0);
+        first.result_sets = result_sets;
+        return Ok(first);
+    }
+    Ok(QueryResult {
+        result_sets: vec![],
+        columns: vec![],
+        rows: vec![],
         // A statement that produced rows is a result set, not a write — the
         // frontend shows "N rows affected" only when nothing returned rows.
-        rows_affected: if saw_result_set { None } else if saw_write { Some(affected) } else { None },
+        rows_affected: if saw_write { Some(affected) } else { None },
         execution_ms,
-        fetch_ms: total_ms - execution_ms,
+        fetch_ms: 0,
         warnings: vec![],
-        truncated,
+        truncated: false,
         geo_bbox: None,
     })
 }
@@ -614,6 +659,7 @@ fn collect_rows(
     rows_it: &mut duckdb::Rows<'_>,
     start: &Instant,
     max_rows: Option<usize>,
+    total_bytes: &mut usize,
     logical_types: &[duckdb::core::LogicalTypeId],
 ) -> Result<CollectedRows> {
     let stmt = rows_it.as_ref().ok_or_else(|| anyhow!("statement gone"))?;
@@ -663,7 +709,13 @@ fn collect_rows(
             truncated = true;
             break;
         }
-        out.push((0..ncols).map(|i| json_cell(row, i)).collect());
+        let decoded: Row = (0..ncols).map(|i| json_cell(row, i)).collect();
+        *total_bytes = total_bytes.saturating_add(crate::db::types::row_bytes(&decoded));
+        if *total_bytes > crate::db::types::MAX_RESULT_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push(decoded);
     }
     Ok((columns, out, first_row_ms, truncated))
 }
@@ -1404,14 +1456,17 @@ mod tests {
         c.file_path = Some("quack://localhost:9494".into());
         c.read_only = true;
         c.extra_params.insert(QUACK_SSL_FINGERPRINT_PARAM.into(), "AA:BB:CC".into());
-        let token = "s3cr'et";
+        let token = "s3cr'; et";
         let q = quack_config(&c, Some(token.into())).unwrap().unwrap();
-        let sql = quack_open_command(&q).unwrap();
-        assert_eq!(sql,
+        let (attach, use_catalog) = quack_open_command(&q).unwrap();
+        assert_eq!(
+            attach,
             "ATTACH 'quack://localhost:9494' AS txui_quack \
-             (TOKEN 's3cr''et', ssl_fingerprint 'AA:BB:CC'); USE txui_quack");
+             (TOKEN 's3cr''; et', ssl_fingerprint 'AA:BB:CC')"
+        );
+        assert_eq!(use_catalog, "USE txui_quack");
 
-        let safe = quack_error(&sql, token).to_string();
+        let safe = quack_error(&attach, token).to_string();
         assert!(!safe.contains(token), "token leaked: {safe}");
         assert!(safe.contains("****"));
         assert!(!serde_json::to_string(&c).unwrap().contains(token));
@@ -1548,14 +1603,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_statement_runs_each_once_and_concatenates() {
+    async fn multi_statement_runs_each_once_and_splits_result_sets() {
         let s = mem().await;
         let r = execute(&s,
             "CREATE TABLE m (a INTEGER); INSERT INTO m VALUES (1); INSERT INTO m VALUES (2); \
-             SELECT a FROM m ORDER BY a; SELECT a * 10 FROM m ORDER BY a").await.unwrap();
-        assert_eq!(r.rows.len(), 4, "{:?}", r.rows);
+             SELECT a FROM m ORDER BY a; SELECT a * 10 AS scaled FROM m ORDER BY a").await.unwrap();
+        assert_eq!(r.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["a"]);
+        assert_eq!(r.rows, vec![vec![serde_json::json!(1)], vec![serde_json::json!(2)]]);
+        assert_eq!(r.result_sets.len(), 1, "{:?}", r.result_sets);
+        assert_eq!(
+            r.result_sets[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["scaled"],
+        );
+        assert_eq!(
+            r.result_sets[0].rows,
+            vec![vec![serde_json::json!(10)], vec![serde_json::json!(20)]],
+        );
         let upd = execute(&s, "UPDATE m SET a = a + 1; DELETE FROM m WHERE a = 3").await.unwrap();
         assert_eq!(upd.rows_affected, Some(3), "{:?}", upd.rows_affected);
+    }
+
+    #[tokio::test]
+    async fn multi_statement_splits_distinct_column_shapes_and_respects_max_rows() {
+        let s = mem().await;
+        let r = execute(&s, "SELECT 1 AS a; SELECT 'x' AS b, 2 AS c").await.unwrap();
+        assert_eq!(
+            r.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["a"],
+        );
+        assert_eq!(r.rows, vec![vec![serde_json::json!(1)]]);
+        assert_eq!(r.result_sets.len(), 1);
+        assert_eq!(
+            r.result_sets[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["b", "c"],
+        );
+        assert_eq!(
+            r.result_sets[0].rows,
+            vec![vec![serde_json::json!("x"), serde_json::json!(2)]],
+        );
+        assert!(!r.truncated);
+
+        // Row cap applies across all result sets in the batch.
+        let capped = execute_capped(
+            &s,
+            "SELECT range AS a FROM range(2); SELECT range AS b FROM range(3)",
+            Some(3),
+        )
+        .await
+        .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.rows.len(), 2);
+        assert_eq!(capped.result_sets.len(), 1);
+        assert_eq!(capped.result_sets[0].rows.len(), 1);
+        assert!(capped.result_sets[0].truncated);
     }
 
     /// Every type class, decoded by the doctrine: NULL first, integers exact,

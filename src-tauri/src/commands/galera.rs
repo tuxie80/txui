@@ -273,82 +273,71 @@ async fn poll_one(
     }
 }
 
-#[tauri::command]
-pub async fn galera_cluster_poll(
-    connection_ids: Vec<Uuid>,
-    // Option because tauri command args have no serde defaults — a caller
-    // that predates ad-hoc monitoring simply omits it.
-    adhoc_configs: Option<Vec<ConnectionConfig>>,
-    on_event: Channel<GaleraNodeEvent>,
-    state: State<'_, AppState>,
-) -> Result<(), crate::apperror::AppError> {
-    let adhoc_configs = adhoc_configs.unwrap_or_default();
-    if connection_ids.is_empty() && adhoc_configs.is_empty() {
-        return Err("no nodes selected".into());
-    }
+enum FanOutTarget {
+    Saved(Uuid),
+    Adhoc(ConnectionConfig),
+}
 
-    let poll_started = Instant::now();
+/// Bounded-concurrency per-node fan-out shared by `galera_cluster_poll`,
+/// `galera_cluster_processlist`, and `galera_consistency_check`.
+///
+/// Spawns one task per target (saved connection IDs followed by ad-hoc
+/// configs), gates execution through a `CONCURRENCY`-wide semaphore, streams
+/// each node's event onto `on_event` as it finishes, and emits the terminal
+/// `Done` event once every task has settled.
+async fn fan_out_nodes<E, F, Fut>(
+    state: &AppState,
+    connection_ids: Vec<Uuid>,
+    adhoc_configs: Vec<ConnectionConfig>,
+    on_event: Channel<E>,
+    is_ok: fn(&E) -> bool,
+    on_shutdown: fn(Uuid, String) -> E,
+    on_done: fn(usize, usize, u64) -> E,
+    run_node: F,
+) where
+    E: Serialize + Send + Sync + 'static,
+    F: Fn(AppState, FanOutTarget, Uuid, String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = E> + Send + 'static,
+{
+    let started = Instant::now();
     let sem = Arc::new(Semaphore::new(CONCURRENCY));
-    let app_state: AppState = (*state).clone();
+    let app_state = state.clone();
+    let run_node = Arc::new(run_node);
     let mut handles = Vec::with_capacity(connection_ids.len() + adhoc_configs.len());
 
-    for conn_id in connection_ids {
+    let targets = connection_ids
+        .into_iter()
+        .map(FanOutTarget::Saved)
+        .chain(adhoc_configs.into_iter().map(FanOutTarget::Adhoc));
+
+    for target in targets {
         let sem = sem.clone();
         let chan = on_event.clone();
         let st = app_state.clone();
+        let run_node = run_node.clone();
 
         handles.push(tokio::spawn(async move {
-            let name = st.configs.read().await.get(&conn_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| conn_id.to_string());
-            let event = match sem.acquire().await {
-                Ok(_permit) => poll_one(&st, conn_id, name).await,
-                Err(_) => GaleraNodeEvent::Node {
-                    connection_id: conn_id,
-                    connection_name: name,
-                    ok: false,
-                    error: Some("executor shutting down".into()),
-                    status_rows: vec![],
-                    variable_rows: vec![],
-                    elapsed_ms: 0,
-                },
+            let (event_id, name) = match &target {
+                FanOutTarget::Saved(conn_id) => {
+                    let name = st.configs.read().await.get(conn_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| conn_id.to_string());
+                    (*conn_id, name)
+                }
+                FanOutTarget::Adhoc(config) => {
+                    let event_id = adhoc_event_id(
+                        config.id,
+                        config.host.as_deref().unwrap_or("localhost"),
+                        config.port.unwrap_or(config.engine.default_port()),
+                    );
+                    (event_id, config.name.clone())
+                }
             };
-            let ok = matches!(event, GaleraNodeEvent::Node { ok: true, .. });
-            let _ = chan.send(event);
-            ok
-        }));
-    }
-
-    // Ad-hoc ("Monitor once") members: the same per-node path — same
-    // semaphore, same timeout, same cleanup — but the config is used as
-    // handed over and is NEVER looked up in or inserted into state.configs.
-    // The event id is the synthetic stable one (see adhoc_event_id), so it
-    // cannot collide with the seed's own node whose id the config still
-    // carries for secret resolution.
-    for config in adhoc_configs {
-        let sem = sem.clone();
-        let chan = on_event.clone();
-        let st = app_state.clone();
-
-        handles.push(tokio::spawn(async move {
-            let event_id = adhoc_event_id(
-                config.id,
-                config.host.as_deref().unwrap_or("localhost"),
-                config.port.unwrap_or(config.engine.default_port()),
-            );
             let event = match sem.acquire().await {
-                Ok(_permit) => poll_one_config(&st, &config, event_id).await,
-                Err(_) => GaleraNodeEvent::Node {
-                    connection_id: event_id,
-                    connection_name: config.name.clone(),
-                    ok: false,
-                    error: Some("executor shutting down".into()),
-                    status_rows: vec![],
-                    variable_rows: vec![],
-                    elapsed_ms: 0,
-                },
+                Ok(_permit) => run_node(st, target, event_id, name).await,
+                Err(_) => on_shutdown(event_id, name),
             };
-            let ok = matches!(event, GaleraNodeEvent::Node { ok: true, .. });
+            let ok = is_ok(&event);
             let _ = chan.send(event);
             ok
         }));
@@ -363,11 +352,50 @@ pub async fn galera_cluster_poll(
             if ok { ok_count += 1; }
         }
     }
-    let _ = on_event.send(GaleraNodeEvent::Done {
+    let _ = on_event.send(on_done(
         nodes,
         ok_count,
-        total_ms: poll_started.elapsed().as_millis() as u64,
-    });
+        started.elapsed().as_millis() as u64,
+    ));
+}
+
+#[tauri::command]
+pub async fn galera_cluster_poll(
+    connection_ids: Vec<Uuid>,
+    // Option because tauri command args have no serde defaults — a caller
+    // that predates ad-hoc monitoring simply omits it.
+    adhoc_configs: Option<Vec<ConnectionConfig>>,
+    on_event: Channel<GaleraNodeEvent>,
+    state: State<'_, AppState>,
+) -> Result<(), crate::apperror::AppError> {
+    let adhoc_configs = adhoc_configs.unwrap_or_default();
+    if connection_ids.is_empty() && adhoc_configs.is_empty() {
+        return Err("no nodes selected".into());
+    }
+
+    fan_out_nodes(
+        &state,
+        connection_ids,
+        adhoc_configs,
+        on_event,
+        |ev| matches!(ev, GaleraNodeEvent::Node { ok: true, .. }),
+        |connection_id, connection_name| GaleraNodeEvent::Node {
+            connection_id,
+            connection_name,
+            ok: false,
+            error: Some("executor shutting down".into()),
+            status_rows: vec![],
+            variable_rows: vec![],
+            elapsed_ms: 0,
+        },
+        |nodes, ok_count, total_ms| GaleraNodeEvent::Done { nodes, ok_count, total_ms },
+        |st, target, event_id, name| async move {
+            match target {
+                FanOutTarget::Saved(conn_id) => poll_one(&st, conn_id, name).await,
+                FanOutTarget::Adhoc(config) => poll_one_config(&st, &config, event_id).await,
+            }
+        },
+    ).await;
     Ok(())
 }
 
@@ -406,8 +434,11 @@ pub(crate) async fn adopt_members(
 
     let seed_host = seed.host.as_deref().unwrap_or("").trim().to_lowercase();
     let seed_port = seed.port.unwrap_or(seed.engine.default_port());
+    let seed_pw = crate::secretstore::get(&state.data_dir, &seed.keychain_key());
+    let seed_ssh_pw = crate::secretstore::get(&state.data_dir, &seed.ssh_keychain_key());
 
-    let mut created: Vec<ConnectionConfig> = Vec::new();
+    let mut staged: Vec<ConnectionConfig> = Vec::new();
+    let mut written_secret_keys: Vec<String> = Vec::new();
     for m in members {
         // The seed's own address among the members means "this node" — never
         // adopt yourself as a second connection.
@@ -421,20 +452,53 @@ pub(crate) async fn adopt_members(
         config.name = m.name;
         config.group = group.clone();
         // Copy BOTH secrets to the new id's keys — a missing one is fine (the
-        // seed may have no password, or key-based SSH).
-        if let Some(pw) = crate::secretstore::get(&state.data_dir, &seed.keychain_key()) {
-            crate::secretstore::set(&state.data_dir, &config.keychain_key(), &pw)
-                .map_err(|e| format!("could not copy the seed's password: {e}"))?;
+        // seed may have no password, or key-based SSH). If any secret write
+        // fails, roll back every secret already written in this call and leave
+        // state.configs untouched.
+        if let Some(ref pw) = seed_pw {
+            let key = config.keychain_key();
+            if let Err(e) = crate::secretstore::set(&state.data_dir, &key, pw) {
+                for written in &written_secret_keys {
+                    crate::secretstore::delete(&state.data_dir, written);
+                }
+                return Err(format!("could not copy the seed's password: {e}").into());
+            }
+            written_secret_keys.push(key);
         }
-        if let Some(pw) = crate::secretstore::get(&state.data_dir, &seed.ssh_keychain_key()) {
-            crate::secretstore::set(&state.data_dir, &config.ssh_keychain_key(), &pw)
-                .map_err(|e| format!("could not copy the seed's SSH password: {e}"))?;
+        if let Some(ref pw) = seed_ssh_pw {
+            let key = config.ssh_keychain_key();
+            if let Err(e) = crate::secretstore::set(&state.data_dir, &key, pw) {
+                for written in &written_secret_keys {
+                    crate::secretstore::delete(&state.data_dir, written);
+                }
+                return Err(format!("could not copy the seed's SSH password: {e}").into());
+            }
+            written_secret_keys.push(key);
         }
-        state.configs.write().await.insert(config.id, config.clone());
-        created.push(config);
+        staged.push(config);
     }
-    super::connections::persist_configs_state(state).await?;
-    Ok(created)
+    if staged.is_empty() {
+        return Ok(staged);
+    }
+    {
+        let mut configs = state.configs.write().await;
+        for config in &staged {
+            configs.insert(config.id, config.clone());
+        }
+    }
+    if let Err(err) = super::connections::persist_configs_state(state).await {
+        {
+            let mut configs = state.configs.write().await;
+            for config in &staged {
+                configs.remove(&config.id);
+            }
+        }
+        for written in &written_secret_keys {
+            crate::secretstore::delete(&state.data_dir, written);
+        }
+        return Err(err);
+    }
+    Ok(staged)
 }
 
 #[tauri::command]
@@ -596,82 +660,29 @@ pub async fn galera_cluster_processlist(
         return Err("no nodes selected".into());
     }
 
-    let poll_started = Instant::now();
-    let sem = Arc::new(Semaphore::new(CONCURRENCY));
-    let app_state: AppState = (*state).clone();
-    let mut handles = Vec::with_capacity(connection_ids.len() + adhoc_configs.len());
-
-    for conn_id in connection_ids {
-        let sem = sem.clone();
-        let chan = on_event.clone();
-        let st = app_state.clone();
-
-        handles.push(tokio::spawn(async move {
-            let name = st.configs.read().await.get(&conn_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| conn_id.to_string());
-            let event = match sem.acquire().await {
-                Ok(_permit) => processlist_one(&st, conn_id, name).await,
-                Err(_) => GaleraProcessEvent::Node {
-                    connection_id: conn_id,
-                    connection_name: name,
-                    ok: false,
-                    error: Some("executor shutting down".into()),
-                    columns: vec![],
-                    rows: vec![],
-                    elapsed_ms: 0,
-                },
-            };
-            let ok = matches!(event, GaleraProcessEvent::Node { ok: true, .. });
-            let _ = chan.send(event);
-            ok
-        }));
-    }
-
-    // Ad-hoc members: same path, config used directly, synthetic STABLE event
-    // id (see adhoc_event_id) so it never collides with the seed's own node.
-    for config in adhoc_configs {
-        let sem = sem.clone();
-        let chan = on_event.clone();
-        let st = app_state.clone();
-
-        handles.push(tokio::spawn(async move {
-            let event_id = adhoc_event_id(
-                config.id,
-                config.host.as_deref().unwrap_or("localhost"),
-                config.port.unwrap_or(config.engine.default_port()),
-            );
-            let event = match sem.acquire().await {
-                Ok(_permit) => processlist_one_config(&st, &config, event_id).await,
-                Err(_) => GaleraProcessEvent::Node {
-                    connection_id: event_id,
-                    connection_name: config.name.clone(),
-                    ok: false,
-                    error: Some("executor shutting down".into()),
-                    columns: vec![],
-                    rows: vec![],
-                    elapsed_ms: 0,
-                },
-            };
-            let ok = matches!(event, GaleraProcessEvent::Node { ok: true, .. });
-            let _ = chan.send(event);
-            ok
-        }));
-    }
-
-    let mut nodes = 0usize;
-    let mut ok_count = 0usize;
-    for h in handles {
-        if let Ok(ok) = h.await {
-            nodes += 1;
-            if ok { ok_count += 1; }
-        }
-    }
-    let _ = on_event.send(GaleraProcessEvent::Done {
-        nodes,
-        ok_count,
-        total_ms: poll_started.elapsed().as_millis() as u64,
-    });
+    fan_out_nodes(
+        &state,
+        connection_ids,
+        adhoc_configs,
+        on_event,
+        |ev| matches!(ev, GaleraProcessEvent::Node { ok: true, .. }),
+        |connection_id, connection_name| GaleraProcessEvent::Node {
+            connection_id,
+            connection_name,
+            ok: false,
+            error: Some("executor shutting down".into()),
+            columns: vec![],
+            rows: vec![],
+            elapsed_ms: 0,
+        },
+        |nodes, ok_count, total_ms| GaleraProcessEvent::Done { nodes, ok_count, total_ms },
+        |st, target, event_id, name| async move {
+            match target {
+                FanOutTarget::Saved(conn_id) => processlist_one(&st, conn_id, name).await,
+                FanOutTarget::Adhoc(config) => processlist_one_config(&st, &config, event_id).await,
+            }
+        },
+    ).await;
     Ok(())
 }
 
@@ -777,6 +788,20 @@ pub async fn galera_cluster_kill(
 /// Sample-mode ceiling: the dialog offers 1k/10k/100k; the clamp keeps a
 /// hand-crafted invoke from turning "sample" into "full scan".
 const MAX_SAMPLE_LIMIT: u64 = 1_000_000;
+
+/// Full-table consistency scan ceiling (matches multi_exec's 300 s): unlike
+/// the 30 s sample/poll probes, a full CRC32 table scan reads every row.
+const FULL_CONSISTENCY_TIMEOUT_SECS: u64 = 300;
+
+/// Per-node timeout for `galera_consistency_check`: `"full"` scans the entire
+/// table and gets a generous ceiling, while `"sample"` (and any other bounded
+/// mode) stays under `PER_NODE_TIMEOUT_SECS`.
+fn consistency_timeout_secs(mode: &str) -> u64 {
+    match mode {
+        "full" => FULL_CONSISTENCY_TIMEOUT_SECS,
+        _ => PER_NODE_TIMEOUT_SECS,
+    }
+}
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -889,8 +914,8 @@ fn cc_cell_i64(v: &serde_json::Value) -> Option<i64> {
 }
 
 /// One node: probe metadata, build the checksum SQL from it, run it — all
-/// under the shared per-node timeout, always cleaning the ephemeral session
-/// up. Errors are reported on the event, never propagated.
+/// under the mode-appropriate per-node timeout, always cleaning the ephemeral
+/// session up. Errors are reported on the event, never propagated.
 async fn consistency_check_one(
     state: &AppState,
     conn_id: Uuid,
@@ -898,6 +923,7 @@ async fn consistency_check_one(
     schema: Option<String>,
     table: String,
     limit: Option<u64>,
+    timeout_secs: u64,
 ) -> ConsistencyEvent {
     let started = Instant::now();
     let done = |ok: bool, error: Option<String>, row_estimate: Option<i64>,
@@ -998,11 +1024,11 @@ async fn consistency_check_one(
     };
 
     let outcome = match tokio::time::timeout(
-        std::time::Duration::from_secs(PER_NODE_TIMEOUT_SECS), run,
+        std::time::Duration::from_secs(timeout_secs), run,
     ).await {
         Ok(Ok((est, sampled, checksum, pk))) => (true, None, est, sampled, checksum, pk),
         Ok(Err(e)) => (false, Some(crate::apperror::AppError::display(&e)), None, 0, None, vec![]),
-        Err(_) => (false, Some(format!("timeout after {}s", PER_NODE_TIMEOUT_SECS)), None, 0, None, vec![]),
+        Err(_) => (false, Some(format!("timeout after {}s", timeout_secs)), None, 0, None, vec![]),
     };
 
     // Shared ephemeral teardown, same as multi_exec and the cluster poll.
@@ -1032,57 +1058,42 @@ pub async fn galera_consistency_check(
         "full" => None,
         other => return Err(format!("unknown consistency-check mode '{other}'").into()),
     };
+    let timeout_secs = consistency_timeout_secs(mode.as_str());
     let schema = if schema.trim().is_empty() { None } else { Some(schema) };
 
-    let run_started = Instant::now();
-    let sem = Arc::new(Semaphore::new(CONCURRENCY));
-    let app_state: AppState = (*state).clone();
-    let mut handles = Vec::with_capacity(connection_ids.len());
-
-    for conn_id in connection_ids {
-        let sem = sem.clone();
-        let chan = on_event.clone();
-        let st = app_state.clone();
-        let schema = schema.clone();
-        let table = table.clone();
-
-        handles.push(tokio::spawn(async move {
-            let name = st.configs.read().await.get(&conn_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| conn_id.to_string());
-            let event = match sem.acquire().await {
-                Ok(_permit) => consistency_check_one(&st, conn_id, name, schema, table, limit).await,
-                Err(_) => ConsistencyEvent::Node {
-                    connection_id: conn_id,
-                    connection_name: name,
-                    ok: false,
-                    error: Some("executor shutting down".into()),
-                    row_estimate: None,
-                    sampled_rows: 0,
-                    checksum_text: None,
-                    pk_columns: vec![],
-                    elapsed_ms: 0,
-                },
-            };
-            let ok = matches!(event, ConsistencyEvent::Node { ok: true, .. });
-            let _ = chan.send(event);
-            ok
-        }));
-    }
-
-    let mut nodes = 0usize;
-    let mut ok_count = 0usize;
-    for h in handles {
-        if let Ok(ok) = h.await {
-            nodes += 1;
-            if ok { ok_count += 1; }
-        }
-    }
-    let _ = on_event.send(ConsistencyEvent::Done {
-        nodes,
-        ok_count,
-        total_ms: run_started.elapsed().as_millis() as u64,
-    });
+    fan_out_nodes(
+        &state,
+        connection_ids,
+        Vec::new(),
+        on_event,
+        |ev| matches!(ev, ConsistencyEvent::Node { ok: true, .. }),
+        |connection_id, connection_name| ConsistencyEvent::Node {
+            connection_id,
+            connection_name,
+            ok: false,
+            error: Some("executor shutting down".into()),
+            row_estimate: None,
+            sampled_rows: 0,
+            checksum_text: None,
+            pk_columns: vec![],
+            elapsed_ms: 0,
+        },
+        |nodes, ok_count, total_ms| ConsistencyEvent::Done { nodes, ok_count, total_ms },
+        move |st, target, _event_id, name| {
+            let schema = schema.clone();
+            let table = table.clone();
+            async move {
+                match target {
+                    FanOutTarget::Saved(conn_id) => {
+                        consistency_check_one(&st, conn_id, name, schema, table, limit, timeout_secs).await
+                    }
+                    FanOutTarget::Adhoc(_) => {
+                        unreachable!("consistency check only fans out over saved connections")
+                    }
+                }
+            }
+        },
+    ).await;
     Ok(())
 }
 
@@ -1169,13 +1180,12 @@ async fn discover_error_log_path(
     }
 }
 
-#[tauri::command]
-pub async fn galera_sst_log_tail(
+async fn sst_log_tail(
+    state: &AppState,
     session_id: Uuid,
     connection_id: Uuid,
-    run_key: String,
+    run_key: &str,
     on_event: Channel<SstLogEvent>,
-    state: State<'_, AppState>,
 ) -> Result<(), crate::apperror::AppError> {
     use crate::apperror::AppError;
 
@@ -1187,9 +1197,30 @@ pub async fn galera_sst_log_tail(
             "the SST log tail is only available for MySQL-family (Galera) sessions"));
     }
 
+    // Verify that `session_id` actually belongs to `connection_id` before
+    // borrowing that saved connection's SSH host/user/credentials.
+    let session_conn = state.session_starts.read().await
+        .get(&session_id)
+        .map(|s| s.connection_id);
+    if session_conn != Some(connection_id) {
+        return Err(AppError::guard(
+            "session does not belong to the requested connection — refusing to use another connection's SSH config"));
+    }
+
     let config = state.configs.read().await.get(&connection_id).cloned()
         .ok_or_else(|| AppError::bad_request("connection not found"))?;
-    run_sst_tail(&state, session_id, &config, &run_key, on_event).await
+    run_sst_tail(state, session_id, &config, run_key, on_event).await
+}
+
+#[tauri::command]
+pub async fn galera_sst_log_tail(
+    session_id: Uuid,
+    connection_id: Uuid,
+    run_key: String,
+    on_event: Channel<SstLogEvent>,
+    state: State<'_, AppState>,
+) -> Result<(), crate::apperror::AppError> {
+    sst_log_tail(&state, session_id, connection_id, &run_key, on_event).await
 }
 
 /// The shared tail body: SSH gate → log-path discovery → spawn → stream, with
@@ -1433,6 +1464,30 @@ mod sst_log_tests {
         assert!(crate::apperror::AppError::display(&err).contains("no SSH configured"));
         assert!(state.sessions.read().await.is_empty(),
             "the SSH gate fires before any session opens");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sst_log_tail_rejects_mismatched_session_and_connection_id() {
+        let dir = temp_dir_for_sst_test("session-conn-pin");
+        let history = crate::history::open_in_memory().await.unwrap();
+        let conn_a = ConnectionConfig::new(Engine::Mysql, "node-a");
+        let mut conn_b = ConnectionConfig::new(Engine::Mysql, "node-b");
+        conn_b.use_ssh = true;
+        conn_b.ssh_host = Some("bastion.example".into());
+        conn_b.ssh_user = Some("ops".into());
+        let mut configs = std::collections::HashMap::new();
+        configs.insert(conn_a.id, conn_a.clone());
+        configs.insert(conn_b.id, conn_b.clone());
+        let state = AppState::new(history, dir.clone(), configs);
+
+        let sid = Uuid::new_v4();
+        state.session_meta.write().await.insert(sid, crate::state::SessionGuard::from_config(&conn_a));
+        state.session_starts.write().await.insert(sid, crate::commands::audit::session_start(&conn_a));
+
+        let ch: Channel<SstLogEvent> = Channel::new(|_| Ok(()));
+        let err = sst_log_tail(&state, sid, conn_b.id, "run-mismatch", ch).await.unwrap_err();
+        assert_eq!(err.code, crate::apperror::ErrorCode::GuardRefused);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1747,6 +1802,46 @@ mod discover_tests {
     }
 
     #[tokio::test]
+    async fn adopt_rolls_back_configs_and_secrets_when_persist_fails() {
+        let dir = temp_dir_for_test("adopt-rollback");
+        let mut seed = ConnectionConfig::new(Engine::Mysql, "galera1");
+        seed.host = Some("127.0.0.1".into());
+        seed.port = Some(3341);
+        seed.user = Some("root".into());
+        let seed_id = seed.id;
+        let mut configs = std::collections::HashMap::new();
+        configs.insert(seed.id, seed);
+        let history = crate::history::open_in_memory().await.unwrap();
+        let state = AppState::new(history, dir.clone(), configs);
+        crate::secretstore::set(&dir, &format!("dbgui:{seed_id}"), "root-pw").unwrap();
+        crate::secretstore::set(&dir, &format!("dbgui-ssh:{seed_id}"), "ssh-pw").unwrap();
+
+        // Force `persist_configs_state` (writing `connections.json`) to fail by
+        // placing a directory at the target file path.
+        std::fs::create_dir_all(dir.join("connections.json")).unwrap();
+
+        let err = adopt_members(&state, seed_id, vec![
+            AdoptMember { host: "127.0.0.1".into(), port: 3342, name: "node2".into() },
+            AdoptMember { host: "127.0.0.1".into(), port: 3343, name: "node3".into() },
+        ], Some("cluster".into())).await.unwrap_err();
+        assert!(!crate::apperror::AppError::display(&err).is_empty());
+
+        // `state.configs` must remain unchanged (only the seed).
+        let map = state.configs.read().await;
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&seed_id));
+        drop(map);
+
+        // No adopted secrets may remain in secrets.json (only the seed's two keys).
+        let secrets = crate::secretstore::plain::read_secrets(&dir);
+        assert_eq!(secrets.len(), 2, "rolled-back adopt must leave only seed secrets: {secrets:?}");
+        assert!(secrets.contains_key(&format!("dbgui:{seed_id}")));
+        assert!(secrets.contains_key(&format!("dbgui-ssh:{seed_id}")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn adhoc_poll_config_never_touches_saved_configs() {
         let dir = temp_dir_for_test("adhoc");
         let history = crate::history::open_in_memory().await.unwrap();
@@ -1903,6 +1998,14 @@ mod consistency_tests {
         assert_eq!(done["type"], "done");
         assert_eq!(done["ok_count"], 3);
     }
+
+    #[test]
+    fn consistency_timeout_distinguishes_full_and_sample_modes() {
+        assert_eq!(consistency_timeout_secs("full"), FULL_CONSISTENCY_TIMEOUT_SECS);
+        assert_eq!(consistency_timeout_secs("sample"), PER_NODE_TIMEOUT_SECS);
+        assert!(consistency_timeout_secs("full") > consistency_timeout_secs("sample"));
+        assert_eq!(consistency_timeout_secs("other"), PER_NODE_TIMEOUT_SECS);
+    }
 }
 
 #[cfg(test)]
@@ -1962,11 +2065,12 @@ mod consistency_live_tests {
                  checksum: Option<String>, elapsed: u64 }
 
     async fn check_all(bed: &LiveBed, table: &str, limit: Option<u64>) -> Vec<Row> {
+        let timeout_secs = consistency_timeout_secs(if limit.is_some() { "sample" } else { "full" });
         let mut out = vec![];
         for (id, name) in &bed.nodes {
             let ev = consistency_check_one(
                 &bed.state, *id, name.clone(),
-                Some("galera_smoke".into()), table.into(), limit).await;
+                Some("galera_smoke".into()), table.into(), limit, timeout_secs).await;
             let ConsistencyEvent::Node {
                 connection_name, ok, error, sampled_rows, checksum_text, elapsed_ms, ..
             } = ev else { panic!("check_one returned a non-Node event") };

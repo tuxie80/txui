@@ -408,9 +408,37 @@ impl ConnectionConfig {
     /// Strip behavior an imported file must not acquire on a new machine.
     /// Returns true when anything was removed.
     pub fn sanitize_import(&mut self) -> bool {
-        let sanitized = self.password_exec.is_some() || self.auto_connect
-            || self.log_dir.is_some() || self.ssh_accept_new_host
-            || self.detected_flavor.is_some() || self.detected_platform.is_some();
+        let mut stripped_ro_param = false;
+        if self.read_only {
+            let before = self.extra_params.len();
+            self.extra_params.retain(|k, _| {
+                let lower = k.trim().to_ascii_lowercase();
+                let bare = lower.strip_prefix("session.").unwrap_or(&lower);
+                !matches!(
+                    bare,
+                    "default_transaction_read_only" | "transaction_read_only" | "tx_read_only"
+                )
+            });
+            stripped_ro_param = self.extra_params.len() != before;
+        }
+        let sanitized = self.password_exec.is_some()
+            || self.password_exec_ttl_secs.is_some()
+            || self.auto_connect
+            || self.log_dir.is_some()
+            || self.ssh_accept_new_host
+            || self.detected_flavor.is_some()
+            || self.detected_platform.is_some()
+            || self.init_sql.is_some()
+            || self.iam_key_path.is_some()
+            || self.ssh_key_path.is_some()
+            || self.ssl_ca_path.is_some()
+            || self.ssl_cert_path.is_some()
+            || self.ssl_key_path.is_some()
+            || self.trust_server_cert
+            || self.enable_cleartext_plugin
+            || self.prod_allow_ddl
+            || self.prod_allow_unfiltered_write
+            || stripped_ro_param;
         self.password_exec = None;
         self.password_exec_ttl_secs = None;
         self.auto_connect = false;
@@ -418,6 +446,16 @@ impl ConnectionConfig {
         self.ssh_accept_new_host = false;
         self.detected_flavor = None;
         self.detected_platform = None;
+        self.init_sql = None;
+        self.iam_key_path = None;
+        self.ssh_key_path = None;
+        self.ssl_ca_path = None;
+        self.ssl_cert_path = None;
+        self.ssl_key_path = None;
+        self.trust_server_cert = false;
+        self.enable_cleartext_plugin = false;
+        self.prod_allow_ddl = false;
+        self.prod_allow_unfiltered_write = false;
         sanitized
     }
 
@@ -1027,5 +1065,57 @@ mod tests {
         assert!(back.db_filter.is_empty());
         let back: super::ConnectionConfig = serde_json::from_value(json).unwrap();
         assert!(back.db_filter.is_empty());
+    }
+
+    #[test]
+    fn sanitize_import_strips_dangerous_paths_flags_and_ro_overrides() {
+        let mut clean = super::ConnectionConfig::new(Engine::Postgres, "clean");
+        assert!(!clean.sanitize_import(), "a fresh config needs no sanitization");
+
+        let mut cfg = super::ConnectionConfig::new(Engine::Mysql, "untrusted");
+        cfg.read_only = true;
+        cfg.password_exec = Some("cat /etc/passwd".into());
+        cfg.password_exec_ttl_secs = Some(60);
+        cfg.auto_connect = true;
+        cfg.log_dir = Some("/tmp/evil".into());
+        cfg.ssh_accept_new_host = true;
+        cfg.detected_flavor = Some("mysql".into());
+        cfg.detected_platform = Some("linux".into());
+        cfg.init_sql = Some("DROP TABLE users".into());
+        cfg.iam_key_path = Some("/tmp/iam.json".into());
+        cfg.ssh_key_path = Some("/tmp/id_rsa".into());
+        cfg.ssl_ca_path = Some("/tmp/ca.pem".into());
+        cfg.ssl_cert_path = Some("/tmp/client.pem".into());
+        cfg.ssl_key_path = Some("/tmp/client.key".into());
+        cfg.trust_server_cert = true;
+        cfg.enable_cleartext_plugin = true;
+        cfg.prod_allow_ddl = true;
+        cfg.prod_allow_unfiltered_write = true;
+        cfg.extra_params.insert("default_transaction_read_only".into(), "off".into());
+        cfg.extra_params.insert("transaction_read_only".into(), "0".into());
+        cfg.extra_params.insert("wait_timeout".into(), "60".into());
+
+        assert!(cfg.sanitize_import());
+        assert_eq!(cfg.password_exec, None);
+        assert_eq!(cfg.password_exec_ttl_secs, None);
+        assert!(!cfg.auto_connect);
+        assert_eq!(cfg.log_dir, None);
+        assert!(!cfg.ssh_accept_new_host);
+        assert_eq!(cfg.detected_flavor, None);
+        assert_eq!(cfg.detected_platform, None);
+        assert_eq!(cfg.init_sql, None);
+        assert_eq!(cfg.iam_key_path, None);
+        assert_eq!(cfg.ssh_key_path, None);
+        assert_eq!(cfg.ssl_ca_path, None);
+        assert_eq!(cfg.ssl_cert_path, None);
+        assert_eq!(cfg.ssl_key_path, None);
+        assert!(!cfg.trust_server_cert);
+        assert!(!cfg.enable_cleartext_plugin);
+        assert!(!cfg.prod_allow_ddl);
+        assert!(!cfg.prod_allow_unfiltered_write);
+        assert!(!cfg.extra_params.contains_key("default_transaction_read_only"));
+        assert!(!cfg.extra_params.contains_key("transaction_read_only"));
+        assert_eq!(cfg.extra_params.get("wait_timeout").map(String::as_str), Some("60"));
+        assert!(!cfg.sanitize_import(), "second sanitize_import is a no-op");
     }
 }

@@ -21,6 +21,12 @@ pub struct EnableStageProgressResult {
     pub consumers_affected: u64,
 }
 
+fn prefix_app_error(prefix: &str, err: anyhow::Error) -> crate::apperror::AppError {
+    let mut ae = crate::apperror::AppError::from(err);
+    ae.message = format!("{prefix}: {}", ae.message);
+    ae
+}
+
 /// Explicit, audited-in-the-UI opt-in to MySQL's runtime stage instrumentation.
 /// These are server configuration writes, so both go through the normal guard.
 #[tauri::command]
@@ -36,11 +42,12 @@ pub async fn enable_mysql_stage_progress(
     };
 
     let instruments = crate::db::mysql::execute(pool, ENABLE_STAGE_INSTRUMENTS).await
-        .map_err(|e| crate::apperror::AppError::from(format!(
-            "enabling stage instruments failed: {e}")))?;
+        .map_err(|e| prefix_app_error("enabling stage instruments failed", e))?;
     let consumers = crate::db::mysql::execute(pool, ENABLE_STAGE_CONSUMERS).await
-        .map_err(|e| crate::apperror::AppError::from(format!(
-            "stage instruments were enabled, but enabling stage consumers failed: {e}")))?;
+        .map_err(|e| prefix_app_error(
+            "stage instruments were enabled, but enabling stage consumers failed",
+            e,
+        ))?;
     Ok(EnableStageProgressResult {
         instruments_affected: instruments.rows_affected.unwrap_or(0),
         consumers_affected: consumers.rows_affected.unwrap_or(0),
@@ -66,5 +73,19 @@ mod tests {
         assert!(super::ENABLE_STAGE_CONSUMERS.contains("events_stages_%"));
         assert!(!super::ENABLE_STAGE_INSTRUMENTS.contains("DELETE"));
         assert!(!super::ENABLE_STAGE_CONSUMERS.contains("DELETE"));
+    }
+
+    #[tokio::test]
+    async fn prefix_app_error_preserves_structured_db_code_and_sqlstate() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let sqlx_err = sqlx::query("SELECT * FROM no_such_table")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        let err = super::prefix_app_error("stage setup failed", anyhow::Error::from(sqlx_err));
+        pool.close().await;
+        assert!(err.message.starts_with("stage setup failed: "), "{}", err.message);
+        assert!(err.db_code.is_some(), "db_code must survive prefixing");
+        assert!(err.sqlstate.is_some(), "sqlstate must survive prefixing");
     }
 }

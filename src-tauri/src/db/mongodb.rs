@@ -178,20 +178,40 @@ pub async fn open(
 /// must not fail because it attempted TLS against a plaintext port. Since the
 /// dial is lazy, the TLS attempt is proven with the probe command before
 /// falling back; the downgrade is logged, never silent.
+/// Sequence of TLS postures [`connect`] tries for a given `SslMode`.
+/// `Preferred` tries TLS first and falls back to plaintext (`false`); every
+/// other mode makes a single attempt.
+fn tls_attempts(mode: &super::types::SslMode) -> &'static [bool] {
+    match mode {
+        super::types::SslMode::Disable => &[false],
+        super::types::SslMode::Preferred => &[true, false],
+        super::types::SslMode::Require
+        | super::types::SslMode::VerifyCa
+        | super::types::SslMode::VerifyFull => &[true],
+    }
+}
+
 pub(crate) async fn connect(
     config: &ConnectionConfig,
     password: Option<String>,
     host_override: Option<(&str, u16)>,
 ) -> Result<(mongodb::Client, bool)> {
-    if matches!(config.ssl_mode, super::types::SslMode::Preferred) {
-        match connect_probed(config, password.clone(), host_override, true).await {
-            Ok(client) => return Ok((client, true)),
-            Err(e) => log::warn!(
-                "MongoDB TLS connect failed (ssl_mode=preferred): {e:#} — retrying without TLS"),
+    let attempts = tls_attempts(&config.ssl_mode);
+    let mut last_err = None;
+    for (i, &tls) in attempts.iter().enumerate() {
+        match connect_probed(config, password.clone(), host_override, tls).await {
+            Ok(client) => return Ok((client, tls)),
+            Err(e) => {
+                if i + 1 < attempts.len() {
+                    log::warn!(
+                        "MongoDB TLS connect failed (ssl_mode=preferred): {e:#} — retrying without TLS"
+                    );
+                }
+                last_err = Some(e);
+            }
         }
     }
-    let tls = !matches!(config.ssl_mode, super::types::SslMode::Disable);
-    Ok((connect_probed(config, password, host_override, tls).await?, tls))
+    Err(last_err.expect("tls_attempts is non-empty"))
 }
 
 /// Build the client and run one `ping` command on it.
@@ -473,23 +493,64 @@ pub async fn find(
 
     let mut docs: Vec<Document> = Vec::new();
     let mut first_ms: Option<u64> = None;
+    let mut approx_bytes = 0usize;
+    let mut cursor_truncated = false;
     while let Some(d) = cursor.try_next().await.map_err(readable)? {
         if first_ms.is_none() { first_ms = Some(start.elapsed().as_millis() as u64); }
+        approx_bytes = approx_bytes.saturating_add(bson_min_doc_bytes(&d));
+        if approx_bytes > super::types::MAX_RESULT_BYTES {
+            cursor_truncated = true;
+            break;
+        }
         docs.push(d);
     }
     let execution_ms = first_ms.unwrap_or_else(|| start.elapsed().as_millis() as u64);
     let fetch_ms = start.elapsed().as_millis() as u64 - execution_ms;
 
-    let (columns, rows) = shape_docs(&docs);
+    let (columns, rows, shape_truncated) = shape_docs_bounded(&docs, super::types::MAX_RESULT_BYTES);
     Ok(QueryResult { result_sets: vec![],
         columns, rows, rows_affected: None, execution_ms, fetch_ms, warnings: vec![],
-        truncated: false,
+        truncated: cursor_truncated || shape_truncated,
         geo_bbox: None,
     })
 }
 
+/// Conservative lower bound on the JSON size of a BSON value, used while
+/// streaming from a cursor so oversized result sets stop early without
+/// buffering unbounded BSON documents in memory.
+fn bson_min_bytes(v: &Bson) -> usize {
+    match v {
+        Bson::Null | Bson::Undefined => 4,
+        Bson::Boolean(_) => 4,
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => 1,
+        Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => s.len() + 2,
+        Bson::ObjectId(_) => 26,
+        Bson::Decimal128(_) => 4,
+        Bson::DateTime(_) => 26,
+        Bson::Binary(b) => b.bytes.len(),
+        Bson::Array(arr) => 2 + arr.iter().map(bson_min_bytes).sum::<usize>(),
+        Bson::Document(d) => bson_min_doc_bytes(d),
+        _ => 4,
+    }
+}
+
+fn bson_min_doc_bytes(d: &Document) -> usize {
+    2 + d.iter().map(|(k, v)| k.len() + 3 + bson_min_bytes(v)).sum::<usize>()
+}
+
 /// Shape a page of documents into grid columns + rows. Exposed for tests.
 pub fn shape_docs(docs: &[Document]) -> (Vec<ColumnInfo>, Vec<Vec<serde_json::Value>>) {
+    let (columns, rows, _) = shape_docs_bounded(docs, usize::MAX);
+    (columns, rows)
+}
+
+/// Shape documents into grid columns + rows while enforcing a decoded byte
+/// budget; rows past `max_bytes` are dropped and the third tuple element is
+/// `true`.
+fn shape_docs_bounded(
+    docs: &[Document],
+    max_bytes: usize,
+) -> (Vec<ColumnInfo>, Vec<Vec<serde_json::Value>>, bool) {
     // Column set: union of top-level keys in first-seen order, `_id` pinned
     // first. A cap exists because a hostile collection could carry thousands
     // of distinct keys across documents.
@@ -523,8 +584,11 @@ pub fn shape_docs(docs: &[Document]) -> (Vec<ColumnInfo>, Vec<Vec<serde_json::Va
         nullable: true,
     }).collect();
 
-    let rows = docs.iter().map(|d| {
-        names.iter().map(|n| match d.get(n) {
+    let mut rows = Vec::with_capacity(docs.len());
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    for d in docs {
+        let row: Vec<serde_json::Value> = names.iter().map(|n| match d.get(n) {
             None => serde_json::Value::Null,
             // A nested value is JSON TEXT in the cell — a grid cell is one
             // value, and CellViewer shows the pretty form on double-click.
@@ -532,10 +596,16 @@ pub fn shape_docs(docs: &[Document]) -> (Vec<ColumnInfo>, Vec<Vec<serde_json::Va
                 serde_json::Value::String(
                     serde_json::to_string(&bson_to_json(v)).unwrap_or_default()),
             Some(v) => bson_to_json(v),
-        }).collect()
-    }).collect();
+        }).collect();
+        total_bytes = total_bytes.saturating_add(super::types::row_bytes(&row));
+        if total_bytes > max_bytes {
+            truncated = true;
+            break;
+        }
+        rows.push(row);
+    }
 
-    (columns, rows)
+    (columns, rows, truncated)
 }
 
 /// `explain()` for a find — the real planner output, not an emulation.
@@ -642,17 +712,24 @@ pub async fn aggregate(
 
     let mut docs: Vec<Document> = Vec::new();
     let mut first_ms: Option<u64> = None;
+    let mut approx_bytes = 0usize;
+    let mut cursor_truncated = false;
     while let Some(d) = cursor.try_next().await.map_err(readable)? {
         if first_ms.is_none() { first_ms = Some(start.elapsed().as_millis() as u64); }
+        approx_bytes = approx_bytes.saturating_add(bson_min_doc_bytes(&d));
+        if approx_bytes > super::types::MAX_RESULT_BYTES {
+            cursor_truncated = true;
+            break;
+        }
         docs.push(d);
     }
     let execution_ms = first_ms.unwrap_or_else(|| start.elapsed().as_millis() as u64);
     let fetch_ms = start.elapsed().as_millis() as u64 - execution_ms;
 
-    let (columns, rows) = shape_docs(&docs);
+    let (columns, rows, shape_truncated) = shape_docs_bounded(&docs, super::types::MAX_RESULT_BYTES);
     Ok(QueryResult { result_sets: vec![],
         columns, rows, rows_affected: None, execution_ms, fetch_ms, warnings: vec![],
-        truncated: false,
+        truncated: cursor_truncated || shape_truncated,
         geo_bbox: None,
     })
 }
@@ -979,10 +1056,28 @@ mod tests {
         // tls=true then no tls parameter — opportunistic, like MySQL.
         let mut c = cfg();
         c.ssl_mode = SslMode::Preferred;
+        assert_eq!(tls_attempts(&SslMode::Preferred), &[true, false]);
+        assert_eq!(tls_attempts(&SslMode::Disable), &[false]);
+        assert_eq!(tls_attempts(&SslMode::Require), &[true]);
+        assert_eq!(tls_attempts(&SslMode::VerifyCa), &[true]);
+        assert_eq!(tls_attempts(&SslMode::VerifyFull), &[true]);
         assert_eq!(build_uri_tls(&c, None, None, true),
                    "mongodb://db.internal:27017?tls=true");
         assert_eq!(build_uri_tls(&c, None, None, false),
                    "mongodb://db.internal:27017");
+    }
+
+    #[test]
+    fn shape_docs_bounded_truncates_when_byte_budget_exceeded() {
+        let docs = vec![
+            doc! { "_id": 1, "payload": "a".repeat(64) },
+            doc! { "_id": 2, "payload": "b".repeat(64) },
+            doc! { "_id": 3, "payload": "c".repeat(64) },
+        ];
+        let (_, rows, truncated) = shape_docs_bounded(&docs, 150);
+        assert!(truncated);
+        assert!(rows.len() < docs.len());
+        assert!(!rows.is_empty());
     }
 
     #[test]

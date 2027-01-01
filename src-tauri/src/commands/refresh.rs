@@ -342,7 +342,7 @@ fn generator_alias(name: &str) -> &str {
     }
 }
 
-async fn mask_value(
+fn mask_value(
     seed: &str,
     scope: &str,
     rule: &RefreshMaskRuleInput,
@@ -473,163 +473,201 @@ fn sensitive(name: &str) -> bool {
 
 pub mod execute;
 
-#[tauri::command]
-pub async fn refresh_mask_apply(input: RefreshMaskBatchInput) -> Result<RefreshMaskBatchResponse, crate::apperror::AppError> {
-    let mut seen = HashSet::new();
-    refresh_mask_apply_tracked(input, &mut seen).await
+/// Validated, pre-indexed mask plan that can be prepared once before a
+/// multi-chunk Refresh execution and applied synchronously to each chunk
+/// inside `spawn_blocking` without re-cloning or re-validating rules per chunk.
+pub(crate) struct PreparedRefreshMask {
+    seed: String,
+    allow_fk_breaking: bool,
+    max_unique_keys: usize,
+    tables: BTreeMap<String, RefreshMaskTableInput>,
+    rules: BTreeMap<String, RefreshMaskRuleInput>,
 }
 
-async fn refresh_mask_apply_tracked(
-    input: RefreshMaskBatchInput,
-    seen: &mut HashSet<String>,
-) -> Result<RefreshMaskBatchResponse, crate::apperror::AppError> {
-    let started = Instant::now();
-    if input.rows.len() > MAX_MASK_BATCH_ROWS {
-        return Err(bad_request("refresh mask batch exceeds the 10000-row limit"));
-    }
-    if input.rules.len() > 10_000 || input.tables.len() > 1000 || input.max_unique_keys == 0 || input.max_unique_keys > MAX_UNIQUE_KEYS {
-        return Err(bad_request("refresh mask batch metadata or unique-key cap is invalid"));
-    }
-    let tables: BTreeMap<String, &RefreshMaskTableInput> = input.tables.iter().map(|table| (table.name.clone(), table)).collect();
-    if tables.len() != input.tables.len() {
-        return Err(bad_request("refresh mask batch contains duplicate tables"));
-    }
-    let rules: BTreeMap<String, &RefreshMaskRuleInput> = input.rules.iter().map(|rule| (format!("{}.{}", rule.table, rule.column), rule)).collect();
-    if rules.len() != input.rules.len() {
-        return Err(bad_request("refresh mask batch contains duplicate table/column rules"));
-    }
-    for (name, rule) in &rules {
-        let table = tables.get(&rule.table).ok_or_else(|| bad_request(format!("{name} has no catalog table")))?;
-        let column = table.columns.iter().find(|column| column.name == rule.column)
-            .ok_or_else(|| bad_request(format!("{name} has no catalog column")))?;
-        if generated(column) && rule.rule != "preserve" {
-            return Err(bad_request(format!("{name} is generated and must be recomputed by the target")));
+impl PreparedRefreshMask {
+    pub(crate) fn prepare(input: &RefreshMaskBatchInput) -> Result<Self, crate::apperror::AppError> {
+        if input.rules.len() > 10_000 || input.tables.len() > 1000 || input.max_unique_keys == 0 || input.max_unique_keys > MAX_UNIQUE_KEYS {
+            return Err(bad_request("refresh mask batch metadata or unique-key cap is invalid"));
         }
-        if rule.rule == "hash" && column.char_max_len.is_some_and(|length| length < 64) {
-            return Err(bad_request(format!("{name} cannot store a 64-character SHA-256 mask")));
-        }
-        if rule.rule != "preserve" && matches!(column.data_type.to_lowercase().as_str(),
-            "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob"
-            | "geometry" | "point" | "linestring" | "polygon" | "multipoint"
-            | "multilinestring" | "multipolygon" | "geometrycollection" | "geography" | "bit")
-        {
-            return Err(bad_request(format!("{name} has an unsupported type for masking")));
-        }
-        if matches!(rule.rule.as_str(), "hash" | "fake")
-            && !matches!(column.data_type.to_lowercase().as_str(), "char" | "varchar" | "text" | "tinytext" | "mediumtext" | "longtext" | "json" | "enum" | "set")
-        {
-            return Err(bad_request(format!("{name} requires a text-compatible column for hash/fake masks")));
-        }
-    }
-    if !input.acknowledge_unmasked_sensitive {
+        let mut tables: BTreeMap<String, RefreshMaskTableInput> = BTreeMap::new();
         for table in &input.tables {
+            if tables.insert(table.name.clone(), table.clone()).is_some() {
+                return Err(bad_request("refresh mask batch contains duplicate tables"));
+            }
+        }
+        let mut rules: BTreeMap<String, RefreshMaskRuleInput> = BTreeMap::new();
+        for rule in &input.rules {
+            let key = format!("{}.{}", rule.table, rule.column);
+            if rules.insert(key, rule.clone()).is_some() {
+                return Err(bad_request("refresh mask batch contains duplicate table/column rules"));
+            }
+        }
+        for (name, rule) in &rules {
+            let table = tables.get(&rule.table).ok_or_else(|| bad_request(format!("{name} has no catalog table")))?;
+            let column = table.columns.iter().find(|column| column.name == rule.column)
+                .ok_or_else(|| bad_request(format!("{name} has no catalog column")))?;
+            if generated(column) && rule.rule != "preserve" {
+                return Err(bad_request(format!("{name} is generated and must be recomputed by the target")));
+            }
+            if rule.rule == "hash" && column.char_max_len.is_some_and(|length| length < 64) {
+                return Err(bad_request(format!("{name} cannot store a 64-character SHA-256 mask")));
+            }
+            if rule.rule != "preserve" && matches!(column.data_type.to_lowercase().as_str(),
+                "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob"
+                | "geometry" | "point" | "linestring" | "polygon" | "multipoint"
+                | "multilinestring" | "multipolygon" | "geometrycollection" | "geography" | "bit")
+            {
+                return Err(bad_request(format!("{name} has an unsupported type for masking")));
+            }
+            if matches!(rule.rule.as_str(), "hash" | "fake")
+                && !matches!(column.data_type.to_lowercase().as_str(), "char" | "varchar" | "text" | "tinytext" | "mediumtext" | "longtext" | "json" | "enum" | "set")
+            {
+                return Err(bad_request(format!("{name} requires a text-compatible column for hash/fake masks")));
+            }
+        }
+        if !input.acknowledge_unmasked_sensitive {
+            for table in &input.tables {
+                for column in &table.columns {
+                    let name = format!("{}.{}", table.name, column.name);
+                    if sensitive(&column.name) && rules.get(&name).is_none_or(|rule| rule.rule == "preserve") {
+                        return Err(bad_request(format!("{name} is sensitive-looking and remains unmasked; explicit acknowledgment is required")));
+                    }
+                }
+            }
+        }
+        if !input.allow_fk_breaking {
+            let mut relations: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+            for relation in &input.relations {
+                relations.entry(relation.relation.clone()).or_default()
+                    .insert(format!("{}.{}", relation.table, relation.column), "preserve".into());
+            }
+            for rule in &input.rules {
+                if let Some(relation) = &rule.relation {
+                    let signature = match rule.rule.as_str() {
+                        "constant" => format!("constant:{}", rule.value.clone().unwrap_or(Value::Null)),
+                        "fake" => format!("fake:{}", generator_alias(rule.generator.as_deref().unwrap_or(""))),
+                        other => other.into(),
+                    };
+                    relations.entry(relation.clone()).or_default()
+                        .insert(format!("{}.{}", rule.table, rule.column), signature);
+                }
+            }
+            for (relation, columns) in relations {
+                let mut signatures = columns.values();
+                let Some(first) = signatures.next() else { continue };
+                if signatures.any(|signature| signature != first) {
+                    return Err(constraint(format!("foreign-key relation {relation} has different mask rules; relational equality would break")));
+                }
+            }
+        }
+        Ok(Self {
+            seed: input.seed.clone(),
+            allow_fk_breaking: input.allow_fk_breaking,
+            max_unique_keys: input.max_unique_keys,
+            tables,
+            rules,
+        })
+    }
+
+    pub(crate) fn apply_batch(
+        &self,
+        rows: &[RefreshMaskRowInput],
+        committed_scope: &RefreshCommittedScopeInput,
+        seen: &mut HashSet<String>,
+    ) -> Result<RefreshMaskBatchResponse, crate::apperror::AppError> {
+        let started = Instant::now();
+        if rows.len() > MAX_MASK_BATCH_ROWS {
+            return Err(bad_request("refresh mask batch exceeds the 10000-row limit"));
+        }
+        let mut output = Vec::with_capacity(rows.len());
+        let mut masked_cells = 0_u64;
+        for row in rows {
+            let table = self.tables.get(&row.table).ok_or_else(|| bad_request(format!("{} has no catalog table", row.table)))?;
+            for column in &table.columns {
+                if generated(column) && row.values.contains_key(&column.name) {
+                    return Err(constraint(format!("{}: generated columns must not be inserted ({})", table.name, column.name)));
+                }
+            }
+            let mut values = Map::new();
             for column in &table.columns {
                 let name = format!("{}.{}", table.name, column.name);
-                if sensitive(&column.name) && rules.get(&name).is_none_or(|rule| rule.rule == "preserve") {
-                    return Err(bad_request(format!("{name} is sensitive-looking and remains unmasked; explicit acknowledgment is required")));
-                }
-            }
-        }
-    }
-    if !input.allow_fk_breaking {
-        let mut relations: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for relation in &input.relations {
-            relations.entry(relation.relation.clone()).or_default()
-                .insert(format!("{}.{}", relation.table, relation.column), "preserve".into());
-        }
-        for rule in &input.rules {
-            if let Some(relation) = &rule.relation {
-                let signature = match rule.rule.as_str() {
-                    "constant" => format!("constant:{}", rule.value.clone().unwrap_or(Value::Null)),
-                    "fake" => format!("fake:{}", generator_alias(rule.generator.as_deref().unwrap_or(""))),
-                    other => other.into(),
+                let source = row.values.get(&column.name).unwrap_or(&Value::Null);
+                let scope = self.rules.get(&name).and_then(|rule| rule.relation.as_ref())
+                    .filter(|_| !self.allow_fk_breaking)
+                    .map(|relation| format!("relation:{relation}"))
+                    .unwrap_or_else(|| format!("column:{name}"));
+                let masked = match self.rules.get(&name) {
+                    Some(rule) => {
+                        let value = mask_value(&self.seed, &scope, rule, column, source)?;
+                        masked_cells += 1;
+                        value
+                    }
+                    None => source.clone(),
                 };
-                relations.entry(relation.clone()).or_default()
-                    .insert(format!("{}.{}", rule.table, rule.column), signature);
-            }
-        }
-        for (relation, columns) in relations {
-            let mut signatures = columns.values();
-            let Some(first) = signatures.next() else { continue };
-            if signatures.any(|signature| signature != first) {
-                return Err(constraint(format!("foreign-key relation {relation} has different mask rules; relational equality would break")));
-            }
-        }
-    }
-    let mut output = Vec::with_capacity(input.rows.len());
-    let mut masked_cells = 0_u64;
-    for row in &input.rows {
-        let table = tables.get(&row.table).ok_or_else(|| bad_request(format!("{} has no catalog table", row.table)))?;
-        for column in &table.columns {
-            if generated(column) && row.values.contains_key(&column.name) {
-                return Err(constraint(format!("{}: generated columns must not be inserted ({})", table.name, column.name)));
-            }
-        }
-        let mut values = Map::new();
-        for column in &table.columns {
-            let name = format!("{}.{}", table.name, column.name);
-            let source = row.values.get(&column.name).unwrap_or(&Value::Null);
-            let scope = rules.get(&name).and_then(|rule| rule.relation.as_ref())
-                .filter(|_| !input.allow_fk_breaking)
-                .map(|relation| format!("relation:{relation}"))
-                .unwrap_or_else(|| format!("column:{name}"));
-            let masked = match rules.get(&name) {
-                Some(rule) => {
-                    let value = mask_value(&input.seed, &scope, rule, column, source).await?;
-                    masked_cells += 1;
-                    value
+                if masked.as_str().is_some_and(|text| text.len() > MAX_MASK_TEXT_BYTES) {
+                    return Err(bad_request(format!("{name} mask output exceeds the 1 MiB text limit")));
                 }
-                None => source.clone(),
-            };
-            if masked.as_str().is_some_and(|text| text.len() > MAX_MASK_TEXT_BYTES) {
-                return Err(bad_request(format!("{name} mask output exceeds the 1 MiB text limit")));
+                values.insert(column.name.clone(), masked);
             }
-            values.insert(column.name.clone(), masked);
+            for index in &table.indexes {
+                if !index.unique && index.name != "PRIMARY" {
+                    continue;
+                }
+                if !index.columns.iter().any(|column| self.rules.get(&format!("{}.{}", table.name, column)).is_some_and(|rule| rule.rule != "preserve")) {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                let mut has_null = false;
+                for name in &index.columns {
+                    let column = table.columns.iter().find(|column| &column.name == name)
+                        .ok_or_else(|| bad_request(format!("{}.{} has no catalog metadata", table.name, name)))?;
+                    let value = values.get(name).ok_or_else(|| bad_request(format!("{}.{} is missing from the outbound row", table.name, name)))?;
+                    has_null |= value.is_null();
+                    parts.push(canonical_column(column, value)?);
+                }
+                if has_null {
+                    continue;
+                }
+                let key = format!("{}\0{}\0{}", table.name, index.name, parts.join("\u{1}"));
+                if seen.contains(&key) {
+                    return Err(constraint(format!(
+                        "{}: masked values collide on unique index {} ({}); committed_rows={} in_flight_rows={}",
+                        table.name, index.name, index.columns.join(", "),
+                        committed_scope.committed_rows, committed_scope.in_flight_rows,
+                    )));
+                }
+                if seen.len() >= self.max_unique_keys {
+                    return Err(constraint(format!(
+                        "{}: unique collision tracking exceeds its key cap; committed_rows={} in_flight_rows={}",
+                        table.name, committed_scope.committed_rows, committed_scope.in_flight_rows,
+                    )));
+                }
+                seen.insert(key);
+            }
+            output.push(RefreshMaskRowInput { table: row.table.clone(), values });
         }
-        for index in &table.indexes {
-            if !index.unique && index.name != "PRIMARY" {
-                continue;
-            }
-            if !index.columns.iter().any(|column| rules.get(&format!("{}.{}", table.name, column)).is_some_and(|rule| rule.rule != "preserve")) {
-                continue;
-            }
-            let mut parts = Vec::new();
-            let mut has_null = false;
-            for name in &index.columns {
-                let column = table.columns.iter().find(|column| &column.name == name)
-                    .ok_or_else(|| bad_request(format!("{}.{} has no catalog metadata", table.name, name)))?;
-                let value = values.get(name).ok_or_else(|| bad_request(format!("{}.{} is missing from the outbound row", table.name, name)))?;
-                has_null |= value.is_null();
-                parts.push(canonical_column(column, value)?);
-            }
-            if has_null {
-                continue;
-            }
-            let key = format!("{}\0{}\0{}", table.name, index.name, parts.join("\u{1}"));
-            if seen.contains(&key) {
-                return Err(constraint(format!(
-                    "{}: masked values collide on unique index {} ({}); committed_rows={} in_flight_rows={}",
-                    table.name, index.name, index.columns.join(", "),
-                    input.committed_scope.committed_rows, input.committed_scope.in_flight_rows,
-                )));
-            }
-            if seen.len() >= input.max_unique_keys {
-                return Err(constraint(format!(
-                    "{}: unique collision tracking exceeds its key cap; committed_rows={} in_flight_rows={}",
-                    table.name, input.committed_scope.committed_rows, input.committed_scope.in_flight_rows,
-                )));
-            }
-            seen.insert(key);
-        }
-        output.push(RefreshMaskRowInput { table: row.table.clone(), values });
+        Ok(RefreshMaskBatchResponse {
+            accepted_rows: output.len() as u64,
+            rows: output,
+            masked_cells,
+            unique_keys: seen.len(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
-    Ok(RefreshMaskBatchResponse {
-        accepted_rows: output.len() as u64,
-        rows: output,
-        masked_cells,
-        unique_keys: seen.len(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
+}
+
+#[tauri::command]
+pub async fn refresh_mask_apply(input: RefreshMaskBatchInput) -> Result<RefreshMaskBatchResponse, crate::apperror::AppError> {
+    tokio::task::spawn_blocking(move || {
+        if input.rows.len() > MAX_MASK_BATCH_ROWS {
+            return Err(bad_request("refresh mask batch exceeds the 10000-row limit"));
+        }
+        let prepared = PreparedRefreshMask::prepare(&input)?;
+        let mut seen = HashSet::new();
+        prepared.apply_batch(&input.rows, &input.committed_scope, &mut seen)
     })
+    .await
+    .map_err(|e| crate::apperror::AppError::local(format!("refresh mask worker failed: {e}")))?
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 pub mod apperror;
+pub mod canonical;
 pub mod db;
 mod history;
 pub mod redisguard;

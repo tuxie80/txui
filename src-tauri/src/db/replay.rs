@@ -141,7 +141,13 @@ async fn read_metadata(pool: &SqlitePool) -> Result<(ReplayMetadata, Vec<u8>)> {
 /// Opens read-only and runs three tiny queries; never decodes a snapshot.
 pub async fn probe(path: &Path) -> Result<ReplayProbe> {
     let pool = open_ro(path).await?;
-    if !has_recording_tables(&pool).await? {
+    let res = probe_with_pool(&pool).await;
+    pool.close().await;
+    res
+}
+
+async fn probe_with_pool(pool: &SqlitePool) -> Result<ReplayProbe> {
+    if !has_recording_tables(pool).await? {
         return Ok(ReplayProbe {
             is_recording: false,
             metadata: None,
@@ -150,7 +156,7 @@ pub async fn probe(path: &Path) -> Result<ReplayProbe> {
             last_timestamp: None,
         });
     }
-    let (meta, dict) = read_metadata(&pool).await?;
+    let (meta, dict) = read_metadata(pool).await?;
     // A recording must have a dictionary to be decodable; without one we still
     // report it as "not a (usable) recording" so the caller falls back to the
     // raw SQLite browser rather than opening an undecodable Replay window.
@@ -168,7 +174,7 @@ pub async fn probe(path: &Path) -> Result<ReplayProbe> {
         let row = sqlx::query(
             "SELECT COUNT(*) AS c, MIN(timestamp) AS f, MAX(timestamp) AS l FROM replay_data",
         )
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
         (
             row.try_get("c")?,
@@ -188,8 +194,9 @@ pub async fn probe(path: &Path) -> Result<ReplayProbe> {
 
 /// A decoder bound to a recording's dictionary. Build once, reuse for every
 /// snapshot — constructing the dictionary is the expensive part.
+#[derive(Clone)]
 pub struct SnapshotDecoder {
-    dict: Vec<u8>,
+    dict: std::sync::Arc<Vec<u8>>,
 }
 
 impl SnapshotDecoder {
@@ -199,7 +206,7 @@ impl SnapshotDecoder {
         if dict.is_empty() {
             bail!("recording has no compression dictionary — cannot decode");
         }
-        Ok(Self { dict })
+        Ok(Self { dict: std::sync::Arc::new(dict) })
     }
 
     /// Decompress one `replay_data.data` blob and parse it as JSON.
@@ -207,7 +214,7 @@ impl SnapshotDecoder {
         // A fresh bulk decompressor per call: `zstd::bulk::Decompressor` is not
         // `Sync`, and building it from an already-owned dictionary is cheap
         // relative to the JSON parse that follows.
-        let mut dctx = zstd::bulk::Decompressor::with_dictionary(&self.dict)
+        let mut dctx = zstd::bulk::Decompressor::with_dictionary(self.dict.as_slice())
             .context("building zstd decompressor from recording dictionary")?;
         let raw = dctx
             .decompress(blob, MAX_SNAPSHOT_BYTES)
@@ -263,7 +270,10 @@ pub async fn snapshot_at(pool: &SqlitePool, decoder: &SnapshotDecoder, ts: &str)
     .await?
     .ok_or_else(|| anyhow!("no snapshot at or before {ts}"))?;
     let blob: Vec<u8> = row.try_get("data")?;
-    decoder.decode(&blob)
+    let dec = decoder.clone();
+    tokio::task::spawn_blocking(move || dec.decode(&blob))
+        .await
+        .map_err(|e| anyhow!("snapshot decode task failed: {e}"))?
 }
 
 // ── Ingest → in-memory columnar cache ───────────────────────────────────────
@@ -300,6 +310,11 @@ pub struct ReplayCache {
     pub timestamps: Vec<String>,
     /// Unix epoch seconds parallel to `timestamps`, for range slicing.
     pub epochs: Vec<i64>,
+    /// Maximum `replay_data.id` captured when `timestamps` was read, so a
+    /// live-appending daemon cannot make `ensure_series` read past the axis.
+    pub max_id: Option<i64>,
+    /// Monotonic open time for oldest-first cache eviction.
+    pub opened_at: std::time::Instant,
     /// Metric series names discovered from a sample at open time — enough for
     /// the manifest's panel/graph layout before the full columns exist.
     pub metric_names: Vec<String>,
@@ -343,13 +358,24 @@ impl ReplayCache {
 /// replaced file gets a new key and is re-ingested.
 pub fn cache_key(path: &Path) -> Result<String> {
     let md = std::fs::metadata(path)?;
+    Ok(format_cache_key(path, &md))
+}
+
+/// Async twin of [`cache_key`] using `tokio::fs::metadata` so command paths
+/// never perform blocking filesystem stat on a Tokio worker thread.
+pub async fn cache_key_async(path: &Path) -> Result<String> {
+    let md = tokio::fs::metadata(path).await?;
+    Ok(format_cache_key(path, &md))
+}
+
+fn format_cache_key(path: &Path, md: &std::fs::Metadata) -> String {
     let mtime = md
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Ok(format!("{}|{}|{}", path.display(), md.len(), mtime))
+    format!("{}|{}|{}", path.display(), md.len(), mtime)
 }
 
 fn parse_epoch(ts: &str) -> i64 {
@@ -517,21 +543,37 @@ fn build_index(names: &[String]) -> HashMap<String, HashMap<String, usize>> {
 /// of snapshots to learn which panels/metrics exist. The heavy aligned columns
 /// are built later by `ensure_series`. This is what makes opening feel instant.
 pub async fn open_light(path: &Path) -> Result<ReplayCache> {
-    let key = cache_key(path)?;
+    let key = cache_key_async(path).await?;
     let pool = open_ro(path).await?;
+    match open_light_with_pool(key, pool.clone()).await {
+        Ok(cache) => Ok(cache),
+        Err(e) => {
+            pool.close().await;
+            Err(e)
+        }
+    }
+}
+
+async fn open_light_with_pool(key: String, pool: SqlitePool) -> Result<ReplayCache> {
     let (meta, dict) = read_metadata(&pool).await?;
     if dict.is_empty() {
         bail!("recording has no compression dictionary — cannot open");
     }
-    let decoder = SnapshotDecoder { dict };
+    let decoder = SnapshotDecoder { dict: Arc::new(dict) };
 
     // Timestamp axis: a projection scan, no decode. Fast even for 10⁵ rows.
-    let ts_rows = sqlx::query("SELECT timestamp FROM replay_data ORDER BY id")
+    // Capture `max_id` alongside the timestamps so a live daemon appending new
+    // rows before `ensure_series` runs cannot desync column length from the axis.
+    let ts_rows = sqlx::query("SELECT id, timestamp FROM replay_data ORDER BY id")
         .fetch_all(&pool)
         .await?;
     let mut timestamps: Vec<String> = Vec::with_capacity(ts_rows.len());
     let mut epochs: Vec<i64> = Vec::with_capacity(ts_rows.len());
+    let mut max_id: Option<i64> = None;
     for r in &ts_rows {
+        if let Ok(id) = r.try_get::<i64, _>("id") {
+            max_id = Some(id);
+        }
         let ts: String = r.try_get("timestamp").unwrap_or_default();
         epochs.push(parse_epoch(&ts));
         timestamps.push(ts);
@@ -541,22 +583,41 @@ pub async fn open_light(path: &Path) -> Result<ReplayCache> {
     // (the session was warming up), so spreading catches populated snapshots
     // for accurate panel-presence + metric-name discovery.
     let n = timestamps.len();
-    let mut presence = PanelPresence::default();
-    let mut names: std::collections::BTreeSet<String> = Default::default();
-    let mut meta = meta;
+    let mut sample_blobs: Vec<Vec<u8>> = Vec::new();
     if n > 0 {
         const SAMPLES: usize = 24;
         let step = (n / SAMPLES).max(1);
-        let mut scratch = HashMap::new();
         let mut i = 0usize;
         while i < n {
-            if let Some(row) = sqlx::query("SELECT data FROM replay_data ORDER BY id LIMIT 1 OFFSET ?")
-                .bind(i as i64)
-                .fetch_optional(&pool)
-                .await?
-            {
-                let blob: Vec<u8> = row.try_get("data").unwrap_or_default();
-                if let Ok(snap) = decoder.decode(&blob) {
+            let row = match max_id {
+                Some(cap) => sqlx::query("SELECT data FROM replay_data WHERE id <= ? ORDER BY id LIMIT 1 OFFSET ?")
+                    .bind(cap)
+                    .bind(i as i64)
+                    .fetch_optional(&pool)
+                    .await?,
+                None => sqlx::query("SELECT data FROM replay_data ORDER BY id LIMIT 1 OFFSET ?")
+                    .bind(i as i64)
+                    .fetch_optional(&pool)
+                    .await?,
+            };
+            if let Some(row) = row {
+                sample_blobs.push(row.try_get("data").unwrap_or_default());
+            }
+            i += step;
+        }
+    }
+
+    let (presence, metric_names, meta) = if sample_blobs.is_empty() {
+        (PanelPresence::default(), Vec::new(), meta)
+    } else {
+        let dec = decoder.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut presence = PanelPresence::default();
+            let mut names: std::collections::BTreeSet<String> = Default::default();
+            let mut scratch = HashMap::new();
+            let mut meta = meta;
+            for blob in &sample_blobs {
+                if let Ok(snap) = dec.decode(blob) {
                     presence.observe(&snap);
                     extract_metrics(&snap, &mut scratch);
                     for k in scratch.keys() {
@@ -569,9 +630,11 @@ pub async fn open_light(path: &Path) -> Result<ReplayCache> {
                     }
                 }
             }
-            i += step;
-        }
-    }
+            (presence, names.into_iter().collect::<Vec<String>>(), meta)
+        })
+        .await
+        .map_err(|e| anyhow!("replay sample decode task failed: {e}"))?
+    };
 
     Ok(ReplayCache {
         key,
@@ -580,7 +643,9 @@ pub async fn open_light(path: &Path) -> Result<ReplayCache> {
         meta,
         timestamps,
         epochs,
-        metric_names: names.into_iter().collect(),
+        max_id,
+        opened_at: std::time::Instant::now(),
+        metric_names,
         presence,
         built: tokio::sync::RwLock::new(None),
         build_secs: std::sync::Mutex::new(None),
@@ -621,17 +686,29 @@ impl ReplayCache {
         // hurting throughput — rayon still saturates the cores within a batch.
         const BATCH: i64 = 2000;
 
+        let Some(max_id) = self.max_id else {
+            let series: HashMap<String, Vec<f64>> = names.into_iter().zip(columns).collect();
+            let built = Arc::new(BuiltSeries { series });
+            *guard = Some(built.clone());
+            *self.build_secs.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(t0.elapsed().as_secs_f64());
+            progress(0, 0);
+            return Ok(built);
+        };
+
         loop {
             let rows = match last_id {
                 None => {
-                    sqlx::query("SELECT id, data FROM replay_data ORDER BY id LIMIT ?")
+                    sqlx::query("SELECT id, data FROM replay_data WHERE id <= ? ORDER BY id LIMIT ?")
+                        .bind(max_id)
                         .bind(BATCH)
                         .fetch_all(&self.pool)
                         .await?
                 }
                 Some(cursor) => {
-                    sqlx::query("SELECT id, data FROM replay_data WHERE id > ? ORDER BY id LIMIT ?")
+                    sqlx::query("SELECT id, data FROM replay_data WHERE id > ? AND id <= ? ORDER BY id LIMIT ?")
                         .bind(cursor)
+                        .bind(max_id)
                         .bind(BATCH)
                         .fetch_all(&self.pool)
                         .await?
@@ -657,7 +734,7 @@ impl ReplayCache {
                 blobs
                     .par_iter()
                     .map_init(
-                        || zstd::bulk::Decompressor::with_dictionary(&dict).ok(),
+                        || zstd::bulk::Decompressor::with_dictionary(dict.as_slice()).ok(),
                         |dctx, blob| {
                             let mut row = vec![f64::NAN; ncols];
                             if let Some(dc) = dctx.as_mut() {
@@ -695,9 +772,8 @@ impl ReplayCache {
         let series: HashMap<String, Vec<f64>> = names.into_iter().zip(columns).collect();
         let built = Arc::new(BuiltSeries { series });
         *guard = Some(built.clone());
-        if let Ok(mut bs) = self.build_secs.lock() {
-            *bs = Some(t0.elapsed().as_secs_f64());
-        }
+        *self.build_secs.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(t0.elapsed().as_secs_f64());
         progress(total.max(done), total);
         Ok(built)
     }
@@ -954,11 +1030,32 @@ mod tests {
 
         let cache = open_light(&db_path).await.unwrap();
         assert_eq!(cache.timestamps.len(), 3);
+        assert_eq!(cache.max_id, Some(1));
+
+        // Append a new row AFTER open_light (simulating a live daemon).
+        // ensure_series must stop at max_id so columns stay aligned with timestamps.
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let rw2 = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+            let payload = serde_json::json!({
+                "metric_manager": { "dml": { "Queries": 99.0 } }
+            });
+            let compressed = comp.compress(&serde_json::to_vec(&payload).unwrap()).unwrap();
+            sqlx::query("INSERT INTO replay_data (id, timestamp, data) VALUES (?, ?, ?)")
+                .bind(2i64)
+                .bind("2026-01-01 00:00:03")
+                .bind(compressed)
+                .execute(&rw2)
+                .await
+                .unwrap();
+            rw2.close().await;
+        }
+
         let built = cache.ensure_series(|_, _| {}).await.unwrap();
         assert_eq!(
             built.series["dml.Queries"],
             vec![10.0, 20.0, 30.0],
-            "id <= 0 rows must not be skipped by ensure_series",
+            "id <= 0 rows must not be skipped and live-appended rows past max_id must not desync columns",
         );
 
         // Simulate a truncated series shorter than `timestamps` — `slice` must clamp, not panic.

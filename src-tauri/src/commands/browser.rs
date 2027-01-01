@@ -106,26 +106,28 @@ pub async fn browse_table(
     let tx_conn = state.tx_conns.read().await.get(&params.session_id).cloned();
     if let Some(txc) = tx_conn {
         let mut guard = txc.lock().await;
-        let r = match &mut *guard {
-            crate::state::TxConn::My(conn) => {
-                let q = build_select(&params.table, &params.filters, &params.sort,
-                                     params.limit, params.offset, false, &Default::default());
-                executed = inline_params(&q.sql, &q.values, LitStyle::Mysql);
-                run_mysql(&mut **conn, q).await.map_err(crate::apperror::AppError::from)
-            }
-            crate::state::TxConn::Pg(conn) => {
-                let types = if params.filters.is_empty() {
-                    Default::default()
-                } else {
-                    browser::pg_column_types(&mut **conn, &params.table).await
-                };
-                let q = build_select(&params.table, &params.filters, &params.sort,
-                                     params.limit, params.offset, true, &types);
-                executed = inline_params(&q.sql, &q.values, LitStyle::Standard);
-                run_pg(&mut **conn, q).await.map_err(crate::apperror::AppError::from)
-            }
-        }?;
-        return Ok(BrowseResult { result: r, executed_sql: executed });
+        if let Some(tx) = guard.as_mut() {
+            let r = match tx {
+                crate::state::TxConn::My(conn) => {
+                    let q = build_select(&params.table, &params.filters, &params.sort,
+                                         params.limit, params.offset, false, &Default::default());
+                    executed = inline_params(&q.sql, &q.values, LitStyle::Mysql);
+                    run_mysql(&mut **conn, q).await.map_err(crate::apperror::AppError::from)
+                }
+                crate::state::TxConn::Pg(conn) => {
+                    let types = if params.filters.is_empty() {
+                        Default::default()
+                    } else {
+                        browser::pg_column_types(&mut **conn, &params.table).await
+                    };
+                    let q = build_select(&params.table, &params.filters, &params.sort,
+                                         params.limit, params.offset, true, &types);
+                    executed = inline_params(&q.sql, &q.values, LitStyle::Standard);
+                    run_pg(&mut **conn, q).await.map_err(crate::apperror::AppError::from)
+                }
+            }?;
+            return Ok(BrowseResult { result: r, executed_sql: executed });
+        }
     }
 
     let result = match session.as_ref() {
@@ -257,6 +259,7 @@ pub async fn browse_table(
                     // multi-GiB file — CPU-bound work that pinned an async worker
                     // for seconds. Off the runtime, mirroring commands/export.rs.
                     let src = src.clone();
+                    src.reset_interrupt();
                     let (limit, offset) = (params.limit.max(0) as usize, params.offset.max(0) as usize);
                     let filters = params.filters.clone();
                     let sort = params.sort.clone();

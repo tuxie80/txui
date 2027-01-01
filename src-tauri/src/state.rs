@@ -151,6 +151,43 @@ pub struct SessionStart {
 }
 pub type SessionStartMap = Arc<RwLock<HashMap<Uuid, SessionStart>>>;
 
+/// Pure read-only + prod-limits gate for a single statement against a
+/// `SessionGuard` (engine-aware: Redis command lines go through `redisguard`,
+/// SQL statements through `sqlguard`).
+///
+/// Shared by `AppState::guard_statement` (live sessions, passing the session's
+/// server-informed Redis catalog when available) and `commands::multi_exec`
+/// (fleet runs against saved configs before opening an ephemeral session,
+/// passing `None` to use the baseline Redis catalog).
+pub fn guard_statement_for(
+    guard: &SessionGuard,
+    redis_catalog: Option<&crate::redisguard::CommandCatalog>,
+    sql: &str,
+) -> Result<(), crate::apperror::AppError> {
+    if guard.engine == Engine::Redis {
+        let class = match redis_catalog {
+            Some(cat) => cat.classify_line(sql),
+            None => crate::redisguard::baseline_catalog().classify_line(sql),
+        };
+        if guard.read_only && class.mutates() {
+            return Err(crate::apperror::AppError::guard(format!(
+                "connection is read-only — {} command rejected",
+                class.as_str()
+            )));
+        }
+        return crate::redisguard::check_prod_limits(guard, sql)
+            .map_err(crate::apperror::AppError::guard);
+    }
+
+    if guard.read_only && crate::sqlguard::is_write_for(Some(guard.engine), sql) {
+        return Err(crate::apperror::AppError::guard(
+            "connection is read-only — write statement rejected",
+        ));
+    }
+    crate::sqlguard::check_prod_limits(guard, sql)
+        .map_err(crate::apperror::AppError::guard)
+}
+
 /// Which client-side query deadline applies, given the connection's setting
 /// and the app-wide one.
 ///
@@ -210,7 +247,7 @@ pub enum TxConn {
     My(sqlx::pool::PoolConnection<sqlx::MySql>),
     Pg(sqlx::pool::PoolConnection<sqlx::Postgres>),
 }
-pub type TxConnMap = Arc<RwLock<HashMap<Uuid, Arc<tokio::sync::Mutex<TxConn>>>>>;
+pub type TxConnMap = Arc<RwLock<HashMap<Uuid, Arc<tokio::sync::Mutex<Option<TxConn>>>>>>;
 
 /// Ingested Dolphie replay recordings, keyed by a `path|size|mtime` fingerprint
 /// so a re-open of the same unchanged file reuses the in-memory columnar cache
@@ -431,7 +468,8 @@ impl AppState {
     ) -> Option<Result<crate::db::types::QueryResult, crate::apperror::AppError>> {
         let txc = self.tx_conns.read().await.get(session_id).cloned()?;
         let mut guard = txc.lock().await;
-        Some(match &mut *guard {
+        let conn = guard.as_mut()?;
+        Some(match conn {
             TxConn::My(conn) => crate::db::mysql::execute_capped(&mut **conn, sql, max_rows)
                 .await
                 .map_err(crate::apperror::AppError::from),
@@ -482,8 +520,15 @@ impl AppState {
                 .await.map_err(crate::apperror::AppError::from),
             LiveSession::Clickhouse(ch) => crate::db::clickhouse::execute(ch, sql)
                 .await.map_err(crate::apperror::AppError::from),
-            LiveSession::Parquet(f) => crate::db::parquet::execute(f, sql)
-                .map_err(crate::apperror::AppError::from),
+            LiveSession::Parquet(f) => {
+                f.reset_interrupt();
+                let f = f.clone();
+                let sql = sql.to_string();
+                tokio::task::spawn_blocking(move || crate::db::parquet::execute(&f, &sql))
+                    .await
+                    .map_err(|e| crate::apperror::AppError::from(format!("parquet task failed: {e}")))?
+                    .map_err(crate::apperror::AppError::from)
+            }
             LiveSession::Duckdb(s) => crate::db::duckdb::execute(s, sql)
                 .await.map_err(crate::apperror::AppError::from),
             // Redis is not SQL; a caller holding a SQL string has already gone
@@ -507,8 +552,14 @@ impl AppState {
     /// write outside a transaction the user believes they are inside: rolling
     /// back afterwards would leave every generated row in place.
     pub async fn has_open_transaction(&self, session_id: &Uuid) -> bool {
-        if self.tx_conns.read().await.contains_key(session_id) {
-            return true;
+        if let Some(txc) = self.tx_conns.read().await.get(session_id).cloned() {
+            let open = match txc.try_lock() {
+                Ok(guard) => guard.is_some(),
+                Err(_) => true,
+            };
+            if open {
+                return true;
+            }
         }
         let session = self.sessions.read().await.get(session_id).cloned();
         match session.as_deref() {
@@ -567,31 +618,23 @@ impl AppState {
 
     pub async fn guard_statement(&self, session_id: &Uuid, sql: &str) -> Result<(), crate::apperror::AppError> {
         let guard = self.session_meta.read().await.get(session_id).cloned();
-        let Some(g) = guard else { return Ok(()) };
-
-        if g.engine == Engine::Redis {
-            // The session's server-informed catalog when the connect-time
-            // `ACL CAT write` probe answered; the shared baseline otherwise.
-            // Never rebuilt per statement.
-            let session_catalog = self.redis_catalogs.read().await.get(session_id).cloned();
-            let class = match &session_catalog {
-                Some(cat) => cat.classify_line(sql),
-                None => crate::redisguard::baseline_catalog().classify_line(sql),
-            };
-            if g.read_only && class.mutates() {
-                return Err(crate::apperror::AppError::guard(format!(
-                    "connection is read-only — {} command rejected", class.as_str())));
+        let Some(g) = guard else {
+            if self.sessions.read().await.contains_key(session_id) {
+                return Err(crate::apperror::AppError::guard(
+                    "session guard metadata missing — rejecting statement",
+                ));
             }
-            return crate::redisguard::check_prod_limits(&g, sql)
-                .map_err(crate::apperror::AppError::guard);
-        }
-
-        if g.read_only && crate::sqlguard::is_write_for(Some(g.engine), sql) {
-            return Err(crate::apperror::AppError::guard(
-                "connection is read-only — write statement rejected"));
-        }
-        crate::sqlguard::check_prod_limits(&g, sql)
-            .map_err(crate::apperror::AppError::guard)
+            return Ok(());
+        };
+        // The session's server-informed catalog when the connect-time
+        // `ACL CAT write` probe answered; the shared baseline otherwise.
+        // Never rebuilt per statement.
+        let session_catalog = if g.engine == Engine::Redis {
+            self.redis_catalogs.read().await.get(session_id).cloned()
+        } else {
+            None
+        };
+        guard_statement_for(&g, session_catalog.as_deref(), sql)
     }
 }
 
@@ -673,9 +716,9 @@ mod cancel_work_tests {
         let listener = tokio::spawn(std::future::pending::<()>());
         let other_listener = tokio::spawn(std::future::pending::<()>());
         state.pg_listeners.write().await.insert("l1".into(),
-            crate::commands::pglisten::ListenerEntry { session_id: sid, handle: listener });
+            crate::commands::pglisten::ListenerEntry { id: 1, session_id: sid, handle: listener });
         state.pg_listeners.write().await.insert("l2".into(),
-            crate::commands::pglisten::ListenerEntry { session_id: other, handle: other_listener });
+            crate::commands::pglisten::ListenerEntry { id: 2, session_id: other, handle: other_listener });
 
         state.cancel_session_work(sid).await;
 
@@ -716,6 +759,20 @@ mod cancel_work_tests {
         let duck = crate::db::duckdb::open_memory_sync(false).expect("duckdb memory");
         state.sessions.write().await.insert(duck_sid, Arc::new(LiveSession::Duckdb(Arc::new(duck))));
         assert!(!state.has_open_transaction(&duck_sid).await);
+    }
+
+    #[tokio::test]
+    async fn guard_statement_fails_closed_for_live_session_without_metadata() {
+        let state = test_state().await;
+        // Unknown session id stays Ok so session-not-found flows work cleanly.
+        assert!(state.guard_statement(&Uuid::new_v4(), "SELECT 1").await.is_ok());
+
+        // Live session in `sessions` without `session_meta` must fail closed.
+        let sid = Uuid::new_v4();
+        let duck = crate::db::duckdb::open_memory_sync(false).expect("duckdb memory");
+        state.sessions.write().await.insert(sid, Arc::new(LiveSession::Duckdb(Arc::new(duck))));
+        let err = state.guard_statement(&sid, "SELECT 1").await.expect_err("must fail closed");
+        assert_eq!(err.code, crate::apperror::ErrorCode::GuardRefused);
     }
 }
 
@@ -811,6 +868,34 @@ mod bulk_border_tests {
         assert!(SessionGuard::from_config(&cfg).db_filter.is_empty());
         cfg.db_filter = vec!["shop".into(), "staging".into()];
         assert_eq!(SessionGuard::from_config(&cfg).db_filter, ["shop", "staging"]);
+    }
+
+    #[test]
+    fn guard_statement_for_enforces_sql_and_redis_rules() {
+        use super::guard_statement_for;
+        use crate::apperror::ErrorCode;
+
+        let mut ro_sql = guard(None, false);
+        ro_sql.read_only = true;
+        assert!(guard_statement_for(&ro_sql, None, "SELECT 1").is_ok());
+        let err = guard_statement_for(&ro_sql, None, "DELETE FROM orders WHERE id = 1").unwrap_err();
+        assert_eq!(err.code, ErrorCode::GuardRefused);
+
+        let prod_sql = guard(Some("prod"), false);
+        let err = guard_statement_for(&prod_sql, None, "DROP TABLE orders").unwrap_err();
+        assert_eq!(err.code, ErrorCode::GuardRefused);
+
+        let mut ro_redis = guard(None, false);
+        ro_redis.engine = Engine::Redis;
+        ro_redis.read_only = true;
+        assert!(guard_statement_for(&ro_redis, None, "GET k").is_ok());
+        let err = guard_statement_for(&ro_redis, None, "SET k v").unwrap_err();
+        assert_eq!(err.code, ErrorCode::GuardRefused);
+
+        let mut prod_redis = guard(Some("prod"), false);
+        prod_redis.engine = Engine::Redis;
+        let err = guard_statement_for(&prod_redis, None, "FLUSHALL").unwrap_err();
+        assert_eq!(err.code, ErrorCode::GuardRefused);
     }
 }
 

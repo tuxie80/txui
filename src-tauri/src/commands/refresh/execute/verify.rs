@@ -129,10 +129,21 @@ impl TableContentState {
     }
 }
 
-fn update_bytes(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update((bytes.len() as u64).to_be_bytes());
-    hash.update(bytes);
-}
+use crate::canonical::update_len_prefixed as update_bytes;
+
+const REFRESH_CANONICAL_OPTIONS: crate::canonical::CanonicalOptions<'static> =
+    crate::canonical::CanonicalOptions {
+        null_encoding: crate::canonical::NullEncoding::LengthPrefixed,
+        int_encoding: crate::canonical::IntEncoding::OrderedBigEndian,
+        decimal_encoding: crate::canonical::DecimalEncoding::PreserveScale,
+        bool_encoding: crate::canonical::BoolEncoding::AsInteger,
+        binary_encoding: crate::canonical::BinaryEncoding::HexEnvelope(REFRESH_BINARY_KEY),
+        scalar_type_err: "value does not match its declared scalar type",
+        int_err: "integer value is not exact",
+        decimal_err: "decimal value is not exact",
+        bool_err: "integer value is not exact",
+        json_number_err: crate::canonical::DEFAULT_JSON_NUMBER_ERR,
+    };
 
 fn integer(data_type: &str) -> bool {
     matches!(
@@ -186,85 +197,17 @@ fn unsupported_reason(column: &ExecuteColumn) -> Option<String> {
 }
 
 fn scalar_text(value: &Value) -> Result<String, String> {
-    match value {
-        Value::String(text) => Ok(text.clone()),
-        Value::Number(number) => Ok(number.to_string()),
-        Value::Bool(value) => Ok(if *value { "1" } else { "0" }.into()),
-        _ => Err("value does not match its declared scalar type".into()),
-    }
+    crate::canonical::scalar_text(value, REFRESH_CANONICAL_OPTIONS.scalar_type_err)
 }
 
+#[cfg(test)]
 fn binary_bytes(value: &Value) -> Result<Vec<u8>, String> {
-    let object = value.as_object().ok_or_else(|| {
-        String::from(
-            "binary value has no raw-byte envelope; verification refuses a text/hex ambiguity",
-        )
-    })?;
-    if object.len() != 1 {
-        return Err(String::from(
-            "binary value has an invalid raw-byte envelope",
-        ));
-    }
-    let encoded = object
-        .get(REFRESH_BINARY_KEY)
-        .and_then(Value::as_str)
-        .ok_or_else(|| String::from("binary value has an invalid raw-byte envelope"))?;
-    hex::decode(encoded)
-        .map_err(|_| String::from("binary raw-byte envelope is not valid hexadecimal"))
+    crate::canonical::decode_binary_envelope(value, REFRESH_BINARY_KEY)
 }
 
+#[cfg(test)]
 fn canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<(), String> {
-    match value {
-        Value::Null => output.push(b'z'),
-        Value::Bool(value) => {
-            output.push(b'b');
-            output.push(u8::from(*value));
-        }
-        Value::Number(number) => {
-            let exact = number
-                .as_i64()
-                .map(|value| value.to_string())
-                .or_else(|| number.as_u64().map(|value| value.to_string()))
-                .ok_or_else(|| {
-                    String::from(
-                        "JSON number is not an exact i64/u64; refusing lossy f64 verification",
-                    )
-                })?;
-            output.push(b'n');
-            output.extend_from_slice(&(exact.len() as u64).to_be_bytes());
-            output.extend_from_slice(exact.as_bytes());
-        }
-        Value::String(text) => {
-            output.push(b's');
-            output.extend_from_slice(&(text.len() as u64).to_be_bytes());
-            output.extend_from_slice(text.as_bytes());
-        }
-        Value::Array(values) => {
-            output.push(b'a');
-            output.extend_from_slice(&(values.len() as u64).to_be_bytes());
-            for value in values {
-                let mut encoded = Vec::new();
-                canonical_json(value, &mut encoded)?;
-                output.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
-                output.extend_from_slice(&encoded);
-            }
-        }
-        Value::Object(values) => {
-            output.push(b'o');
-            output.extend_from_slice(&(values.len() as u64).to_be_bytes());
-            let mut entries = values.iter().collect::<Vec<_>>();
-            entries.sort_by(|left, right| left.0.cmp(right.0));
-            for (key, value) in entries {
-                output.extend_from_slice(&(key.len() as u64).to_be_bytes());
-                output.extend_from_slice(key.as_bytes());
-                let mut encoded = Vec::new();
-                canonical_json(value, &mut encoded)?;
-                output.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
-                output.extend_from_slice(&encoded);
-            }
-        }
-    }
-    Ok(())
+    crate::canonical::canonical_json(value, output)
 }
 
 fn canonical_cell(column: &ExecuteColumn, value: &Value) -> Result<Option<Vec<u8>>, String> {
@@ -272,35 +215,20 @@ fn canonical_cell(column: &ExecuteColumn, value: &Value) -> Result<Option<Vec<u8
         return Ok(None);
     }
     let data_type = column.data_type.to_ascii_lowercase();
-    let (tag, payload) = if value.is_null() {
-        (b'z', Vec::new())
-    } else if integer(&data_type) || matches!(data_type.as_str(), "bool" | "boolean") {
-        let text = scalar_text(value)?;
-        let signed = text
-            .parse::<i128>()
-            .map_err(|_| "integer value is not exact".to_string())?;
-        let ordered = (signed as u128) ^ (1_u128 << 127);
-        (b'i', ordered.to_be_bytes().to_vec())
+    let kind = if integer(&data_type) || matches!(data_type.as_str(), "bool" | "boolean") {
+        crate::canonical::CanonicalKind::Integer
     } else if decimal(&data_type) {
-        let text = scalar_text(value)?;
-        rust_decimal::Decimal::from_str(&text)
-            .map_err(|_| "decimal value is not exact".to_string())?;
-        (b'd', text.into_bytes())
+        crate::canonical::CanonicalKind::Decimal
     } else if binary(&data_type) {
-        (b'b', binary_bytes(value)?)
+        crate::canonical::CanonicalKind::Binary
     } else if textual(&data_type) || temporal(&data_type) {
-        (b's', scalar_text(value)?.into_bytes())
+        crate::canonical::CanonicalKind::TextOrTemporal
     } else if data_type == "json" {
-        let mut encoded = Vec::new();
-        canonical_json(value, &mut encoded)?;
-        (b'j', encoded)
+        crate::canonical::CanonicalKind::Json
     } else {
         return Ok(None);
     };
-    let mut output = vec![tag];
-    output.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    output.extend_from_slice(&payload);
-    Ok(Some(output))
+    crate::canonical::canonical_cell(kind, value, &REFRESH_CANONICAL_OPTIONS).map(Some)
 }
 
 fn canonical_key(table: &ExecuteTable, values: &Map<String, Value>) -> Result<Vec<u8>, String> {
@@ -397,10 +325,10 @@ fn differing_columns(
     {
         let changed = expected.iter().zip(&actual).any(|(expected, actual)| {
             match (
-                canonical_cell(column, &expected.values[&column.name]),
-                canonical_cell(column, &actual.values[&column.name]),
+                expected.values.get(&column.name).map(|v| canonical_cell(column, v)),
+                actual.values.get(&column.name).map(|v| canonical_cell(column, v)),
             ) {
-                (Ok(expected), Ok(actual)) => expected != actual,
+                (Some(Ok(expected)), Some(Ok(actual))) => expected != actual,
                 _ => true,
             }
         });
@@ -408,8 +336,8 @@ fn differing_columns(
             let mut label = column.name.clone();
             if decimal(&column.data_type.to_ascii_lowercase()) {
                 let scales = expected.iter().zip(&actual).find_map(|(expected, actual)| {
-                    let expected_value = &expected.values[&column.name];
-                    let actual_value = &actual.values[&column.name];
+                    let expected_value = expected.values.get(&column.name)?;
+                    let actual_value = actual.values.get(&column.name)?;
                     let expected_encoded = canonical_cell(column, expected_value).ok()?;
                     let actual_encoded = canonical_cell(column, actual_value).ok()?;
                     if expected_encoded == actual_encoded {
@@ -588,29 +516,56 @@ pub async fn verify_committed_batch(
         "SELECT {selected} FROM {} WHERE {predicate}",
         relation(&table.target_schema, &table.table)
     );
+    run.set_target_fingerprint(&sql).await;
     let grid = target_grid(target, &sql, expected.len(), cancel_rx).await?;
-    let actual = target_rows(table, &grid).map_err(|_| {
-        failed(format!(
-            "{} target verification rows could not be canonically decoded",
-            source_key(table)
-        ))
-    })?;
-    if actual.len() != expected.len() {
-        table_report_mut(run, table).content_status = "failed".into();
-        return Err(failed(format!(
-            "{} target content re-read returned {} rows for {} committed identities; committed chunks remain",
-            source_key(table),
-            actual.len(),
-            expected.len()
-        )));
+    enum VerifyCalcError {
+        CountMismatch(String),
+        Other(String),
     }
-    let outbound = rows_sha256(table, expected).map_err(|error| {
-        failed(format!(
-            "outbound content is not exactly verifiable: {error}"
-        ))
-    })?;
-    let target = rows_sha256(table, &actual)
-        .map_err(|error| failed(format!("target content is not exactly verifiable: {error}")))?;
+    let table_owned = table.clone();
+    let expected_owned = expected.to_vec();
+    let calc = tokio::task::spawn_blocking(move || {
+        let actual = target_rows(&table_owned, &grid).map_err(|_| {
+            VerifyCalcError::Other(format!(
+                "{} target verification rows could not be canonically decoded",
+                source_key(&table_owned)
+            ))
+        })?;
+        if actual.len() != expected_owned.len() {
+            return Err(VerifyCalcError::CountMismatch(format!(
+                "{} target content re-read returned {} rows for {} committed identities; committed chunks remain",
+                source_key(&table_owned),
+                actual.len(),
+                expected_owned.len()
+            )));
+        }
+        let outbound = rows_sha256(&table_owned, &expected_owned).map_err(|error| {
+            VerifyCalcError::Other(format!(
+                "outbound content is not exactly verifiable: {error}"
+            ))
+        })?;
+        let target_hash = rows_sha256(&table_owned, &actual).map_err(|error| {
+            VerifyCalcError::Other(format!(
+                "target content is not exactly verifiable: {error}"
+            ))
+        })?;
+        let diff_columns = if outbound != target_hash {
+            Some(differing_columns(&table_owned, &expected_owned, &actual).join(","))
+        } else {
+            None
+        };
+        Ok((outbound, target_hash, diff_columns))
+    })
+    .await
+    .map_err(|e| failed(format!("Refresh verification worker failed: {e}")))?;
+    let (outbound, target, diff_columns) = match calc {
+        Ok(tuple) => tuple,
+        Err(VerifyCalcError::CountMismatch(message)) => {
+            table_report_mut(run, table).content_status = "failed".into();
+            return Err(failed(message));
+        }
+        Err(VerifyCalcError::Other(message)) => return Err(failed(message)),
+    };
     let chunk_index = content.chunks + 1;
     let matched = outbound == target;
     let report = table_report_mut(run, table);
@@ -629,7 +584,7 @@ pub async fn verify_committed_batch(
     }
     if !matched {
         report.content_status = "failed".into();
-        let columns = differing_columns(table, expected, &actual).join(",");
+        let columns = diff_columns.unwrap_or_default();
         return Err(failed(format!(
             "{} masked-content SHA-256 mismatch at verification chunk {chunk_index} (columns: {columns}); committed chunks remain and no row values are included",
             source_key(table)
@@ -962,5 +917,16 @@ mod tests {
         }
         assert_eq!(content.chunks, CHUNK_HASH_REPORT_CAP as u64 + 3);
         assert_eq!(content.finish().len(), 64);
+    }
+
+    #[test]
+    fn differing_columns_handles_missing_keys_without_panicking() {
+        let table = table();
+        let expected = vec![row(1, Value::String("ok".into()), "1.00", &[1, 2])];
+        let mut actual_row = row(1, Value::String("ok".into()), "1.00", &[1, 2]);
+        actual_row.values.remove("amount");
+        let actual = vec![actual_row];
+        let diff = differing_columns(&table, &expected, &actual);
+        assert_eq!(diff, vec!["amount"]);
     }
 }

@@ -1,13 +1,24 @@
-use futures_util::TryStreamExt;
+mod clone;
+mod lexer;
+mod runner;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, Connection, SqlSafeStr};
 use tauri::State;
 use uuid::Uuid;
 
 use crate::apperror::AppError;
 use crate::db::types::Engine;
 use crate::state::AppState;
+
+pub use clone::{MigrationCloneForeignKey, MigrationCloneResult, MigrationCloneTable};
+pub use runner::{MigrationDeploymentEvent, MigrationExecutionResult};
+#[cfg(test)]
+use runner::MigrationStatementExecution;
+
+use clone::clone_scratch;
+use lexer::validate_rehearsal_statement;
+use runner::{admin_for, run_statements, RunMode, RunRequest};
 
 const MAX_MIGRATION_SQL_BYTES: usize = 16 * 1024 * 1024;
 
@@ -160,78 +171,6 @@ pub struct MigrationScratchRecord {
     pub updated_at: String,
 }
 
-enum AdminConnection {
-    My(sqlx::MySqlConnection),
-    Pg(sqlx::PgConnection),
-}
-
-impl AdminConnection {
-    async fn execute(&mut self, sql: &str) -> Result<(), AppError> {
-        match self {
-            Self::My(conn) => sqlx::raw_sql(AssertSqlSafe(sql.to_owned()).into_sql_str())
-                .execute(conn).await.map(|_| ()).map_err(AppError::from),
-            Self::Pg(conn) => sqlx::raw_sql(AssertSqlSafe(sql.to_owned()).into_sql_str())
-                .execute(conn).await.map(|_| ()).map_err(AppError::from),
-        }
-    }
-
-    async fn drain(&mut self, sql: &str) -> Result<u64, sqlx::Error> {
-        let mut affected = 0u64;
-        match self {
-            Self::My(conn) => {
-                let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(conn);
-                while let Some(item) = stream.try_next().await? {
-                    if let sqlx::Either::Left(done) = item {
-                        affected = affected.saturating_add(done.rows_affected());
-                    }
-                }
-            },
-            Self::Pg(conn) => {
-                let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(conn);
-                while let Some(item) = stream.try_next().await? {
-                    if let sqlx::Either::Left(done) = item {
-                        affected = affected.saturating_add(done.rows_affected());
-                    }
-                }
-            },
-        }
-        Ok(affected)
-    }
-
-    async fn backend_id(&mut self) -> Result<u64, AppError> {
-        match self {
-            Self::My(conn) => Ok(sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(conn).await?),
-            Self::Pg(conn) => {
-                let id: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(conn).await?;
-                u64::try_from(id).map_err(|_| AppError::local("PostgreSQL returned an invalid backend pid"))
-            },
-        }
-    }
-
-    async fn scratch_exists(&mut self, name: &str) -> Result<bool, AppError> {
-        let count: i64 = match self {
-            Self::My(conn) => sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?",
-            ).bind(name).fetch_one(conn).await?,
-            Self::Pg(conn) => sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = $1",
-            ).bind(name).fetch_one(conn).await?,
-        };
-        Ok(count > 0)
-    }
-
-    async fn close(self) {
-        let _ = self.close_checked().await;
-    }
-
-    async fn close_checked(self) -> Result<(), AppError> {
-        match self {
-            Self::My(conn) => conn.close().await.map_err(AppError::from),
-            Self::Pg(conn) => conn.close().await.map_err(AppError::from),
-        }
-    }
-}
-
 fn scratch_create_sql(engine: Engine, name: &str) -> String {
     match engine {
         Engine::Mysql => format!("CREATE DATABASE `{}`", name.replace('`', "``")),
@@ -309,17 +248,6 @@ pub(crate) async fn scratch_record(state: &AppState, run_key: &str) -> Result<Mi
         .ok_or_else(|| AppError::new(crate::apperror::ErrorCode::NotFound, "scratch rehearsal was not found"))
 }
 
-async fn admin_for(state: &AppState, session_id: Uuid) -> Result<(Engine, AdminConnection), AppError> {
-    let session = crate::db::connection::get_session_pub(session_id, &state.sessions).await?;
-    match session.as_ref() {
-        crate::db::types::LiveSession::Mysql(pool) =>
-            Ok((Engine::Mysql, AdminConnection::My(pool.acquire().await?.detach()))),
-        crate::db::types::LiveSession::Postgres(pool) =>
-            Ok((Engine::Postgres, AdminConnection::Pg(pool.acquire().await?.detach()))),
-        _ => Err(AppError::unsupported("scratch rehearsal supports MySQL/MariaDB and PostgreSQL only")),
-    }
-}
-
 pub(crate) async fn create_scratch_named(
     state: &AppState,
     session_id: Uuid,
@@ -332,14 +260,30 @@ pub(crate) async fn create_scratch_named(
     scratch_guard(&guard)?;
     state.guard_statement(&session_id, &scratch_create_sql(guard.engine, name)).await?;
     insert_scratch(state, run_key, session_id, guard.engine, name).await?;
-    let (engine, mut admin) = admin_for(state, session_id).await?;
+    let (engine, mut admin) = match admin_for(state, session_id).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            let message = format!("could not acquire rehearsal connection for {name}: {error}");
+            let _ = scratch_status(state, run_key, "failed", Some(&message)).await;
+            return Err(error);
+        }
+    };
 
     if cancel_rx.try_recv().is_ok() {
         admin.close().await;
         scratch_status(state, run_key, "cancelled", None).await?;
         return Err(AppError::new(crate::apperror::ErrorCode::Cancelled, "scratch creation cancelled before writing"));
     }
-    if admin.scratch_exists(name).await? {
+    let exists = match admin.scratch_exists(name).await {
+        Ok(exists) => exists,
+        Err(error) => {
+            admin.close().await;
+            let message = format!("could not verify whether scratch object {name} exists: {error}");
+            let _ = scratch_status(state, run_key, "failed", Some(&message)).await;
+            return Err(error);
+        }
+    };
+    if exists {
         admin.close().await;
         let message = format!("scratch object {name} already exists; it was not reused or dropped");
         scratch_status(state, run_key, "failed", Some(&message)).await?;
@@ -384,241 +328,6 @@ pub(crate) async fn create_scratch_named(
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct MigrationCloneTable {
-    pub name: String,
-    pub serial_columns: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MigrationCloneForeignKey {
-    pub name: String,
-    pub table: String,
-    pub columns: Vec<String>,
-    pub ref_table: String,
-    pub ref_columns: Vec<String>,
-    pub on_delete: String,
-    pub on_update: String,
-    pub validated: Option<bool>,
-    pub match_type: Option<String>,
-    pub deferrable: Option<bool>,
-    pub deferred: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct MigrationCloneResult {
-    pub run_key: String,
-    pub tables_cloned: u64,
-    pub statements_executed: u64,
-    pub total_statements: u64,
-    pub serial_sequences: u64,
-    pub foreign_keys_added: u64,
-}
-
-fn mysql_ident(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
-}
-
-fn pg_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn pg_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn parse_pg_action_columns(inner: &str) -> Result<Vec<String>, AppError> {
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::bad_request("referential action column list cannot be empty"));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut cols = Vec::new();
-    let mut i = 0usize;
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i >= bytes.len() {
-            return Err(AppError::bad_request("invalid referential action column list"));
-        }
-        let col = if bytes[i] == b'"' {
-            i += 1;
-            let mut out = String::new();
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        out.push('"');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                let ch = trimmed[i..].chars().next().expect("valid utf-8 boundary");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            if !closed || out.is_empty() || out.contains('\0') {
-                return Err(AppError::bad_request("invalid quoted column in referential action"));
-            }
-            out
-        } else {
-            let start = i;
-            let first = trimmed[i..].chars().next().expect("non-empty");
-            if !(first.is_ascii_alphabetic() || first == '_') {
-                return Err(AppError::bad_request("invalid identifier in referential action"));
-            }
-            i += first.len_utf8();
-            while i < bytes.len() {
-                let ch = trimmed[i..].chars().next().expect("valid utf-8 boundary");
-                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
-                    i += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            trimmed[start..i].to_string()
-        };
-        cols.push(col);
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b',' {
-            i += 1;
-        } else {
-            return Err(AppError::bad_request("unexpected token in referential action column list"));
-        }
-    }
-    Ok(cols)
-}
-
-fn normalize_referential_action(engine: Engine, raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    let collapsed = trimmed.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    let upper = collapsed.to_ascii_uppercase();
-    match upper.as_str() {
-        "NO ACTION" | "RESTRICT" | "CASCADE" | "SET NULL" | "SET DEFAULT" => return Ok(upper),
-        _ => {}
-    }
-    if engine == Engine::Postgres {
-        let bytes = trimmed.as_bytes();
-        let mut i = 0usize;
-        let take_kw = |pos: &mut usize, kw: &str| -> bool {
-            let b = kw.as_bytes();
-            if *pos + b.len() > bytes.len() { return false; }
-            if !bytes[*pos..*pos + b.len()].eq_ignore_ascii_case(b) { return false; }
-            if *pos + b.len() < bytes.len()
-                && (bytes[*pos + b.len()].is_ascii_alphanumeric() || bytes[*pos + b.len()] == b'_')
-            {
-                return false;
-            }
-            *pos += b.len();
-            true
-        };
-        if take_kw(&mut i, "SET") {
-            let ws_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-            if i > ws_start {
-                let kind = if take_kw(&mut i, "NULL") {
-                    Some("SET NULL")
-                } else if take_kw(&mut i, "DEFAULT") {
-                    Some("SET DEFAULT")
-                } else {
-                    None
-                };
-                if let Some(prefix) = kind {
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-                    if bytes.get(i) == Some(&b'(') && trimmed.ends_with(')') && i < trimmed.len() - 1 {
-                        let inner = &trimmed[i + 1..trimmed.len() - 1];
-                        let cols = parse_pg_action_columns(inner)?;
-                        let quoted = cols.iter().map(|c| pg_ident(c)).collect::<Vec<_>>().join(", ");
-                        return Ok(format!("{prefix} ({quoted})"));
-                    }
-                }
-            }
-        }
-    }
-    Err(AppError::bad_request(format!("unsupported foreign key referential action: {trimmed}")))
-}
-
-fn clone_statements(
-    engine: Engine,
-    source_schema: &str,
-    scratch_schema: &str,
-    tables: &[MigrationCloneTable],
-    foreign_keys: &[MigrationCloneForeignKey],
-) -> Result<Vec<String>, AppError> {
-    let q = match engine {
-        Engine::Mysql => mysql_ident,
-        Engine::Postgres => pg_ident,
-        _ => unreachable!("clone engine was validated"),
-    };
-    let qualified = |schema: &str, table: &str| format!("{}.{}", q(schema), q(table));
-    let mut tables = tables.to_vec();
-    tables.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut statements = Vec::new();
-    for table in &tables {
-        statements.push(match engine {
-            Engine::Mysql => format!(
-                "CREATE TABLE {} LIKE {}",
-                qualified(scratch_schema, &table.name), qualified(source_schema, &table.name),
-            ),
-            Engine::Postgres => format!(
-                "CREATE TABLE {} (LIKE {} INCLUDING ALL)",
-                qualified(scratch_schema, &table.name), qualified(source_schema, &table.name),
-            ),
-            _ => unreachable!(),
-        });
-        for column in &table.serial_columns {
-            let sequence = format!("txui_seq_{}", &format!("{:x}", Sha256::digest(
-                format!("{scratch_schema}/{}/{column}", table.name).as_bytes(),
-            ))[..16]);
-            statements.push(format!("CREATE SEQUENCE {}", qualified(scratch_schema, &sequence)));
-            statements.push(format!(
-                "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
-                qualified(scratch_schema, &table.name), q(column),
-            ));
-            statements.push(format!(
-                "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT nextval({}::regclass)",
-                qualified(scratch_schema, &table.name), q(column),
-                pg_literal(&format!("{}.{}", q(scratch_schema), q(&sequence))),
-            ));
-        }
-    }
-    let mut foreign_keys = foreign_keys.to_vec();
-    foreign_keys.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
-    for fk in foreign_keys {
-        let on_delete = normalize_referential_action(engine, &fk.on_delete)?;
-        let on_update = normalize_referential_action(engine, &fk.on_update)?;
-        let mut sql = format!(
-            "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
-            qualified(scratch_schema, &fk.table), q(&fk.name),
-            fk.columns.iter().map(|column| q(column)).collect::<Vec<_>>().join(", "),
-            qualified(scratch_schema, &fk.ref_table),
-            fk.ref_columns.iter().map(|column| q(column)).collect::<Vec<_>>().join(", "),
-        );
-        if engine == Engine::Postgres {
-            match fk.match_type.as_deref() {
-                Some("full") => sql.push_str(" MATCH FULL"),
-                Some("partial") => sql.push_str(" MATCH PARTIAL"),
-                _ => {},
-            }
-        }
-        sql.push_str(&format!(" ON DELETE {on_delete} ON UPDATE {on_update}"));
-        if engine == Engine::Postgres {
-            if fk.validated == Some(false) { sql.push_str(" NOT VALID"); }
-            if fk.deferrable == Some(true) {
-                sql.push_str(" DEFERRABLE");
-                if fk.deferred == Some(true) { sql.push_str(" INITIALLY DEFERRED"); }
-            }
-        }
-        statements.push(sql);
-    }
-    Ok(statements)
-}
-
 #[tauri::command]
 pub async fn migration_rehearsal_clone(
     run_key: String,
@@ -630,434 +339,6 @@ pub async fn migration_rehearsal_clone(
     state: State<'_, AppState>,
 ) -> Result<MigrationCloneResult, AppError> {
     clone_scratch(run_key, source_session_id, source_schema, affected, tables, foreign_keys, &state).await
-}
-
-async fn clone_scratch(
-    run_key: String,
-    source_session_id: Uuid,
-    source_schema: String,
-    affected: Vec<String>,
-    tables: Vec<MigrationCloneTable>,
-    foreign_keys: Vec<MigrationCloneForeignKey>,
-    state: &AppState,
-) -> Result<MigrationCloneResult, AppError> {
-    let record = scratch_record(state, &run_key).await?;
-    let session_id = Uuid::parse_str(&record.session_id)
-        .map_err(|_| AppError::local("scratch record has an invalid session id"))?;
-    let job_key = crate::state::ext_job_key(session_id, &run_key);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut jobs = state.ext_jobs.write().await;
-        if jobs.contains_key(&job_key) {
-            return Err(AppError::bad_request("scratch work is already running; cancel it before starting another operation"));
-        }
-        jobs.insert(job_key.clone(), cancel_tx);
-    }
-    let result = clone_scratch_inner(
-        run_key, source_session_id, source_schema, affected, tables, foreign_keys,
-        &mut cancel_rx, state,
-    ).await;
-    state.ext_jobs.write().await.remove(&job_key);
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn clone_scratch_inner(
-    run_key: String,
-    source_session_id: Uuid,
-    source_schema: String,
-    affected: Vec<String>,
-    tables: Vec<MigrationCloneTable>,
-    foreign_keys: Vec<MigrationCloneForeignKey>,
-    cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
-    state: &AppState,
-) -> Result<MigrationCloneResult, AppError> {
-    let record = scratch_record(state, &run_key).await?;
-    if record.status != "active" {
-        return Err(AppError::bad_request("clone requires an active scratch rehearsal"));
-    }
-    let session_id = Uuid::parse_str(&record.session_id)
-        .map_err(|_| AppError::local("scratch record has an invalid session id"))?;
-    let guard = state.session_meta.read().await.get(&session_id).cloned()
-        .ok_or_else(|| AppError::new(crate::apperror::ErrorCode::NotFound, "rehearsal session is not open"))?;
-    scratch_guard(&guard)?;
-    let source_connection = state.session_starts.read().await.get(&source_session_id)
-        .map(|start| start.connection_id.to_string()).unwrap_or_default();
-    if source_connection != record.connection_id {
-        return Err(AppError::bad_request(
-            "the initial native clone requires source and rehearsal sessions on the same connection",
-        ));
-    }
-    if source_schema.trim().is_empty() || affected.is_empty() {
-        return Err(AppError::bad_request("choose a source schema and at least one affected table"));
-    }
-    let mut names: std::collections::BTreeSet<String> = affected.iter().cloned().collect();
-    loop {
-        let before = names.len();
-        for fk in &foreign_keys {
-            if names.contains(&fk.table) || names.contains(&fk.ref_table) {
-                names.insert(fk.table.clone());
-                names.insert(fk.ref_table.clone());
-            }
-        }
-        if names.len() == before { break; }
-    }
-    let tables: Vec<_> = tables.into_iter().filter(|table| names.contains(&table.name)).collect();
-    if tables.is_empty() {
-        return Err(AppError::bad_request("none of the affected tables exists in the source catalog"));
-    }
-    let foreign_keys: Vec<_> = foreign_keys.into_iter()
-        .filter(|fk| names.contains(&fk.table) && names.contains(&fk.ref_table)).collect();
-    let serial_sequences = tables.iter().map(|table| table.serial_columns.len() as u64).sum();
-    let foreign_keys_added = foreign_keys.len() as u64;
-    let statements = clone_statements(guard.engine, &source_schema, &record.name, &tables, &foreign_keys)?;
-    let total_statements = statements.len() as u64;
-    let tables_cloned = tables.len() as u64;
-
-    let (_, mut admin) = admin_for(state, session_id).await?;
-    if guard.engine == Engine::Postgres {
-        let search_path = format!("SET search_path TO {}", pg_ident(&source_schema));
-        if let Err(error) = admin.execute(&search_path).await {
-            admin.close().await;
-            return Err(AppError::local(format!("cannot select clone source schema: {error}")));
-        }
-    }
-    let mut executed = 0;
-    for statement in statements {
-        state.guard_statement(&session_id, &statement).await?;
-        let result = tokio::select! {
-            result = admin.execute(&statement) => Some(result),
-            _ = &mut *cancel_rx => None,
-        };
-        match result {
-            Some(Ok(())) => executed += 1,
-            Some(Err(error)) => {
-                admin.close().await;
-                let message = format!("clone stopped at statement {}/{}: {error}; SQL: {statement}; earlier cloned objects remain in {}", executed + 1, total_statements, record.name);
-                scratch_status(state, &run_key, "active", Some(&message)).await?;
-                return Err(AppError::local(message));
-            },
-            None => {
-                admin.close().await;
-                let message = format!("clone cancelled after {}/{} statements; earlier cloned objects remain in {}", executed, total_statements, record.name);
-                scratch_status(state, &run_key, "active", Some(&message)).await?;
-                return Err(AppError::new(crate::apperror::ErrorCode::Cancelled, message));
-            },
-        }
-    }
-    admin.close().await;
-    scratch_status(state, &run_key, "active", None).await?;
-    Ok(MigrationCloneResult {
-        run_key,
-        tables_cloned,
-        statements_executed: executed,
-        total_statements,
-        serial_sequences,
-        foreign_keys_added,
-    })
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MigrationStatementExecution {
-    pub number: u64,
-    pub line: u64,
-    pub ms: u64,
-    pub rows_affected: u64,
-    pub ok: bool,
-    pub error: Option<String>,
-    pub error_code: String,
-    pub db_code: String,
-    pub sqlstate: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MigrationExecutionResult {
-    pub run_key: String,
-    pub sql_sha256: String,
-    pub backend_id: Option<u64>,
-    pub statement_total: u64,
-    pub executed: u64,
-    pub committed: u64,
-    pub unknown: u64,
-    pub failed: u64,
-    pub not_started: u64,
-    pub statements: Vec<MigrationStatementExecution>,
-    pub ok: bool,
-    pub cancelled: bool,
-    pub partial: bool,
-    pub ms: u64,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum MigrationDeploymentEvent {
-    Started { run_key: String, statement_total: u64, database: String },
-    Backend { backend_id: u64 },
-    Statement { statement: MigrationStatementExecution, committed: u64, unknown: u64, failed: u64, not_started: u64 },
-    Done { ok: bool, cancelled: bool, committed: u64, unknown: u64, failed: u64, not_started: u64 },
-}
-
-fn send_deployment_event(
-    on_event: Option<&tauri::ipc::Channel<MigrationDeploymentEvent>>,
-    event: MigrationDeploymentEvent,
-) {
-    if let Some(channel) = on_event { let _ = channel.send(event); }
-}
-
-#[derive(Debug, PartialEq)]
-enum MigrationToken {
-    Word(String),
-    Number,
-    Symbol(char),
-    Other,
-}
-
-fn migration_word(tokens: &[MigrationToken], at: usize, expected: &str) -> bool {
-    matches!(tokens.get(at), Some(MigrationToken::Word(word)) if word == expected)
-}
-
-fn migration_tokens(engine: Engine, sql: &str) -> Result<Vec<MigrationToken>, AppError> {
-    let bytes = sql.as_bytes();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_whitespace() { i += 1; continue; }
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-')
-            || c == b'#' && engine == Engine::Mysql {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-            continue;
-        }
-        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            if matches!(bytes.get(i + 2), Some(b'!') | Some(b'+')) {
-                return Err(AppError::bad_request("executable comments are outside the rehearsal model"));
-            }
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if engine == Engine::Postgres && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth != 0 { return Err(AppError::bad_request("unterminated migration comment")); }
-            continue;
-        }
-        if engine == Engine::Postgres
-            && matches!(c, b'e' | b'E')
-            && bytes.get(i + 1) == Some(&b'\'')
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'$')))
-        {
-            i += 2;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    if i + 1 >= bytes.len() { break; }
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') { i += 2; continue; }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed { return Err(AppError::bad_request("unterminated quoted text in migration SQL")); }
-            tokens.push(MigrationToken::Other);
-            continue;
-        }
-        if matches!(c, b'\'' | b'"' | b'`') {
-            let quote = c;
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if engine == Engine::Mysql && bytes[i] == b'\\' { i += 2; continue; }
-                if bytes[i] == quote {
-                    if bytes.get(i + 1) == Some(&quote) { i += 2; continue; }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed { return Err(AppError::bad_request("unterminated quoted text in migration SQL")); }
-            tokens.push(MigrationToken::Other);
-            continue;
-        }
-        if c == b'$' && engine == Engine::Postgres {
-            let mut end = i + 1;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') { end += 1; }
-            if end < bytes.len() && bytes[end] == b'$' {
-                let tag = &sql[i..=end];
-                let content = end + 1;
-                let Some(relative) = sql[content..].find(tag) else {
-                    return Err(AppError::bad_request("unterminated dollar-quoted text in migration SQL"));
-                };
-                i = content + relative + tag.len();
-                tokens.push(MigrationToken::Other);
-                continue;
-            }
-        }
-        if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$')) { i += 1; }
-            tokens.push(MigrationToken::Word(sql[start..i].to_ascii_uppercase()));
-            continue;
-        }
-        if c.is_ascii_digit() {
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') { i += 1; }
-            tokens.push(MigrationToken::Number);
-            continue;
-        }
-        if c.is_ascii() {
-            tokens.push(MigrationToken::Symbol(c as char));
-        } else {
-            tokens.push(MigrationToken::Other);
-        }
-        i += 1;
-    }
-    Ok(tokens)
-}
-
-fn validate_rehearsal_statement(
-    engine: Engine,
-    sql: &str,
-    input: &MigrationStatementInput,
-) -> Result<(), AppError> {
-    if !input.supported {
-        return Err(AppError::bad_request(format!("statement at line {} is not fully modeled", input.line)));
-    }
-    if !matches!(input.kind.as_str(), "create-table" | "alter-table" | "drop-table" | "create-index" | "drop-index") {
-        return Err(AppError::bad_request(format!("statement kind {} is not allowed in rehearsal", input.kind)));
-    }
-    let tokens = migration_tokens(engine, sql)?;
-    if tokens.iter().any(|token| matches!(token, MigrationToken::Symbol('.'))) {
-        return Err(AppError::bad_request(format!(
-            "statement at line {} contains a qualified object name; rehearsal statements must stay unqualified inside scratch",
-            input.line,
-        )));
-    }
-    for forbidden in ["SELECT", "INSERT", "DELETE", "MERGE", "CALL", "DO", "EXEC", "EXECUTE", "COPY", "GRANT", "REVOKE", "TRUNCATE", "USE"] {
-        if tokens.iter().any(|token| matches!(token, MigrationToken::Word(word) if word == forbidden)) {
-            return Err(AppError::bad_request(format!(
-                "statement at line {} contains {forbidden}, outside the DDL-only rehearsal model", input.line,
-            )));
-        }
-    }
-    let create_table = migration_word(&tokens, 0, "CREATE")
-        && (migration_word(&tokens, 1, "TABLE")
-            || migration_word(&tokens, 1, "TEMPORARY") && migration_word(&tokens, 2, "TABLE"));
-    let alter_table = migration_word(&tokens, 0, "ALTER") && migration_word(&tokens, 1, "TABLE");
-    let drop_table = migration_word(&tokens, 0, "DROP")
-        && (migration_word(&tokens, 1, "TABLE")
-            || migration_word(&tokens, 1, "TEMPORARY") && migration_word(&tokens, 2, "TABLE"));
-    let create_index = migration_word(&tokens, 0, "CREATE")
-        && (migration_word(&tokens, 1, "INDEX")
-            || migration_word(&tokens, 1, "UNIQUE") && migration_word(&tokens, 2, "INDEX"));
-    let drop_index = migration_word(&tokens, 0, "DROP") && migration_word(&tokens, 1, "INDEX");
-    let shape_matches = match input.kind.as_str() {
-        "create-table" => create_table,
-        "alter-table" => alter_table,
-        "drop-table" => drop_table,
-        "create-index" => create_index,
-        "drop-index" => drop_index,
-        _ => false,
-    };
-    if !shape_matches {
-        return Err(AppError::bad_request(format!(
-            "statement at line {} does not match its reviewed {} shape", input.line, input.kind,
-        )));
-    }
-    Ok(())
-}
-
-fn execution_summary(run_key: &str, sql_sha256: String, statement_total: usize) -> MigrationExecutionResult {
-    MigrationExecutionResult {
-        run_key: run_key.into(), sql_sha256, backend_id: None,
-        statement_total: statement_total as u64, executed: 0, committed: 0,
-        unknown: 0, failed: 0, not_started: statement_total as u64,
-        statements: Vec::new(), ok: false, cancelled: false, partial: false,
-        ms: 0, error: None,
-    }
-}
-
-fn finalize_execution_counts(summary: &mut MigrationExecutionResult, started: std::time::Instant) {
-    summary.committed = summary.executed;
-    summary.not_started = summary.statement_total.saturating_sub(summary.statements.len() as u64);
-    summary.ms = started.elapsed().as_millis() as u64;
-    summary.partial = summary.executed > 0 || summary.failed > 0 || summary.unknown > 0
-        || !summary.ok && !summary.statements.is_empty();
-}
-
-async fn finish_execution(
-    state: &AppState,
-    run_key: &str,
-    status: &str,
-    started: std::time::Instant,
-    mut summary: MigrationExecutionResult,
-) -> Result<MigrationExecutionResult, AppError> {
-    finalize_execution_counts(&mut summary, started);
-    let persisted_hash = (status == "executed").then_some(summary.sql_sha256.as_str());
-    if let Err(error) = scratch_execution_status(state, run_key, status, summary.error.as_deref(), persisted_hash).await {
-        summary.ok = false;
-        summary.partial = true;
-        let message = format!("execution finished, but its scratch registry state could not be saved: {error}");
-        summary.error = Some(match summary.error {
-            Some(previous) => format!("{previous}; {message}"),
-            None => message,
-        });
-    }
-    Ok(summary)
-}
-
-async fn audit_execution_statement(
-    state: &AppState,
-    record: &MigrationScratchRecord,
-    session_id: Uuid,
-    statement: &MigrationStatementExecution,
-    total: usize,
-    sql: &str,
-    started_at: String,
-) {
-    let start = state.session_starts.read().await.get(&session_id).cloned();
-    let ended_at = crate::commands::audit::lifecycle_now();
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("migration-rehearsal:{}", record.run_key),
-        stmt_index: Some(statement.number as i64),
-        stmt_total: Some(total as i64),
-        session_id: record.session_id.clone(),
-        tab_title: "Migration Cockpit (rehearsal)".into(),
-        database: record.name.clone(),
-        source: "migration_rehearsal".into(),
-        started_at,
-        ended_at,
-        duration_ms: statement.ms as i64,
-        connection_name: start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: record.engine.clone(),
-        ok: statement.ok,
-        rows_out: 0,
-        rows_affected: statement.ok.then_some(statement.rows_affected as i64),
-        error: statement.error.clone(),
-        error_code: statement.error_code.clone(),
-        db_code: statement.db_code.clone(),
-        sqlstate: statement.sqlstate.clone(),
-        sql: sql.into(),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] migration rehearsal insert failed: {error:#}");
-    }
 }
 
 #[tauri::command]
@@ -1155,170 +436,24 @@ async fn execute_scratch_inner(
         return Err(AppError::bad_request("scratch was claimed by another operation; execution was refused"));
     }
 
-    let started = std::time::Instant::now();
-    let total = raw_statements.len();
-    let mut summary = execution_summary(&record.run_key, actual_hash, total);
-    if cancel_rx.try_recv().is_ok() {
-        summary.cancelled = true;
-        summary.error = Some("migration rehearsal cancelled before acquiring a connection; no migration statement ran".into());
-        return finish_execution(state, &record.run_key, "execution_cancelled", started, summary).await;
-    }
-    let acquired = tokio::select! {
-        result = admin_for(state, session_id) => Some(result),
-        _ = &mut *cancel_rx => None,
-    };
-    let (_, mut admin) = match acquired {
-        Some(Ok(connection)) => connection,
-        Some(Err(error)) => {
-            summary.error = Some(format!("could not acquire the pinned rehearsal connection: {error}"));
-            return finish_execution(state, &record.run_key, "execution_failed", started, summary).await;
-        },
-        None => {
-            summary.cancelled = true;
-            summary.error = Some("migration rehearsal cancelled before acquiring a connection; no migration statement ran".into());
-            return finish_execution(state, &record.run_key, "execution_cancelled", started, summary).await;
-        },
-    };
-    let backend = tokio::select! {
-        result = admin.backend_id() => Some(result),
-        _ = &mut *cancel_rx => None,
-    };
-    match backend {
-        Some(Ok(id)) => summary.backend_id = Some(id),
-        Some(Err(error)) => {
-            let _ = admin.close_checked().await;
-            summary.error = Some(format!("could not identify the pinned rehearsal backend: {error}"));
-            return finish_execution(state, &record.run_key, "execution_failed", started, summary).await;
-        },
-        None => {
-            let _ = admin.close_checked().await;
-            summary.cancelled = true;
-            summary.error = Some("migration rehearsal cancelled before selecting scratch; no migration statement ran".into());
-            return finish_execution(state, &record.run_key, "execution_cancelled", started, summary).await;
-        },
-    }
-    let backend_id = summary.backend_id.expect("backend id was assigned");
     let cancel_key = format!("panel-{session_id}-migration-{}", record.run_key);
-    let select_scratch = match guard.engine {
-        Engine::Mysql => format!("USE {}", mysql_ident(&record.name)),
-        Engine::Postgres => format!("SET search_path TO {}", pg_ident(&record.name)),
-        _ => unreachable!("scratch engine was validated"),
-    };
-    state.kills.write().await.insert(cancel_key.clone(), crate::state::KillHandle {
-        backend_id, fingerprint: crate::db::connection::statement_fingerprint(&select_scratch),
-    });
-    let selected = tokio::select! {
-        result = admin.drain(&select_scratch) => Some(result),
-        _ = &mut *cancel_rx => None,
-    };
-    match selected {
-        Some(Ok(_)) => {
-            state.kills.write().await.remove(&cancel_key);
+    run_statements(
+        state,
+        RunRequest {
+            mode: RunMode::Rehearsal,
+            session_id,
+            run_key: &record.run_key,
+            engine: guard.engine,
+            target_schema: &record.name,
+            sql_sha256: actual_hash,
+            raw_statements: &raw_statements,
+            metadata: &metadata,
+            cancel_key: &cancel_key,
+            on_event: None,
         },
-        Some(Err(error)) => {
-            state.kills.write().await.remove(&cancel_key);
-            let _ = admin.close_checked().await;
-            summary.error = Some(format!("could not select recorded scratch {}: {error}", record.name));
-            return finish_execution(state, &record.run_key, "execution_failed", started, summary).await;
-        },
-        None => {
-            crate::commands::query::stop_in_flight(
-                session_id, &cancel_key, &state.sessions, &state.kills, &state.ch_kills,
-            ).await;
-            let _ = admin.close_checked().await;
-            summary.cancelled = true;
-            summary.error = Some("migration rehearsal cancelled while selecting scratch; no migration statement ran".into());
-            return finish_execution(state, &record.run_key, "execution_cancelled", started, summary).await;
-        },
-    }
-
-    for (index, (statement_sql, input)) in raw_statements.iter().zip(&metadata).enumerate() {
-        if cancel_rx.try_recv().is_ok() {
-            summary.cancelled = true;
-            summary.error = Some(format!("cancelled before statement {}; earlier statements remain in scratch", index + 1));
-            break;
-        }
-        let statement_started = std::time::Instant::now();
-        let statement_started_at = crate::commands::audit::lifecycle_now();
-        state.kills.write().await.insert(cancel_key.clone(), crate::state::KillHandle {
-            backend_id,
-            fingerprint: crate::db::connection::statement_fingerprint(statement_sql),
-        });
-        let outcome = tokio::select! {
-            result = admin.drain(statement_sql) => Some(result),
-            _ = &mut *cancel_rx => None,
-        };
-        let number = index as u64 + 1;
-        let statement = match outcome {
-            Some(Ok(rows)) => {
-                state.kills.write().await.remove(&cancel_key);
-                summary.executed += 1;
-                MigrationStatementExecution {
-                    number, line: input.line, ms: statement_started.elapsed().as_millis() as u64,
-                    rows_affected: rows, ok: true, error: None,
-                    error_code: String::new(), db_code: String::new(), sqlstate: String::new(),
-                }
-            },
-            Some(Err(error)) => {
-                state.kills.write().await.remove(&cancel_key);
-                summary.failed += 1;
-                let error = AppError::from(error);
-                MigrationStatementExecution {
-                    number, line: input.line, ms: statement_started.elapsed().as_millis() as u64,
-                    rows_affected: 0, ok: false, error: Some(error.display()),
-                    error_code: error.code.as_str().into(),
-                    db_code: error.db_code.unwrap_or_default(), sqlstate: error.sqlstate.unwrap_or_default(),
-                }
-            },
-            None => {
-                crate::commands::query::stop_in_flight(
-                    session_id, &cancel_key, &state.sessions, &state.kills, &state.ch_kills,
-                ).await;
-                summary.cancelled = true;
-                summary.unknown += 1;
-                MigrationStatementExecution {
-                    number, line: input.line, ms: statement_started.elapsed().as_millis() as u64,
-                    rows_affected: 0, ok: false,
-                    error: Some("cancellation requested before this statement completed; its server outcome is unverified".into()),
-                    error_code: crate::apperror::ErrorCode::Cancelled.as_str().into(),
-                    db_code: String::new(), sqlstate: String::new(),
-                }
-            },
-        };
-        if !statement.ok && summary.error.is_none() {
-            summary.error = statement.error.clone();
-        }
-        audit_execution_statement(
-            state, &record, session_id, &statement, total, statement_sql, statement_started_at,
-        ).await;
-        summary.statements.push(statement);
-        if summary.cancelled || summary.failed > 0 { break; }
-        if cancel_rx.try_recv().is_ok() {
-            summary.cancelled = true;
-            summary.error = Some(format!("cancelled after statement {number}; completed work remains in scratch"));
-            break;
-        }
-    }
-    if !summary.cancelled && summary.failed == 0 && summary.executed as usize == total {
-        summary.ok = true;
-        summary.error = None;
-    } else if summary.error.is_none() {
-        summary.error = Some(format!(
-            "migration rehearsal stopped after {}/{} statements; scratch was not rolled back",
-            summary.executed, total,
-        ));
-    }
-    if let Err(error) = admin.close_checked().await {
-        summary.ok = false;
-        let message = format!("pinned rehearsal connection could not be closed cleanly: {error}");
-        summary.error = Some(match summary.error.take() {
-            Some(previous) => format!("{previous}; {message}"),
-            None => message,
-        });
-    }
-    let status = if summary.cancelled { "execution_cancelled" }
-        else if summary.ok { "executed" } else { "execution_failed" };
-    finish_execution(state, &record.run_key, status, started, summary).await
+        cancel_rx,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -1350,72 +485,6 @@ async fn deployment_status(state: &AppState, run_key: &str, status: &str, error:
         "UPDATE migration_deployment SET status = ?, error = ?, updated_at = datetime('now') WHERE run_key = ?",
     ).bind(status).bind(error).bind(run_key).execute(&state.history).await?;
     Ok(())
-}
-
-async fn finish_deployment(
-    state: &AppState,
-    run_key: &str,
-    status: &str,
-    started: std::time::Instant,
-    mut summary: MigrationExecutionResult,
-    on_event: Option<&tauri::ipc::Channel<MigrationDeploymentEvent>>,
-) -> Result<MigrationExecutionResult, AppError> {
-    finalize_execution_counts(&mut summary, started);
-    if let Err(error) = deployment_status(state, run_key, status, summary.error.as_deref()).await {
-        summary.ok = false;
-        summary.partial = true;
-        let message = format!("deployment finished, but its durable run state could not be saved: {error}");
-        summary.error = Some(match summary.error {
-            Some(previous) => format!("{previous}; {message}"),
-            None => message,
-        });
-    }
-    send_deployment_event(on_event, MigrationDeploymentEvent::Done {
-        ok: summary.ok, cancelled: summary.cancelled, committed: summary.committed,
-        unknown: summary.unknown, failed: summary.failed, not_started: summary.not_started,
-    });
-    Ok(summary)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn audit_deployment_statement(
-    state: &AppState,
-    run_key: &str,
-    session_id: Uuid,
-    engine: Engine,
-    database: &str,
-    statement: &MigrationStatementExecution,
-    total: usize,
-    sql: &str,
-    started_at: String,
-) {
-    let start = state.session_starts.read().await.get(&session_id).cloned();
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("migration:{run_key}"),
-        stmt_index: Some(statement.number as i64),
-        stmt_total: Some(total as i64),
-        session_id: session_id.to_string(),
-        tab_title: "Migration Cockpit (deployment)".into(),
-        database: database.into(),
-        source: "migration".into(),
-        started_at,
-        ended_at: crate::commands::audit::lifecycle_now(),
-        duration_ms: statement.ms as i64,
-        connection_name: start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: engine.wire_name().into(),
-        ok: statement.ok,
-        rows_out: 0,
-        rows_affected: statement.ok.then_some(statement.rows_affected as i64),
-        error: statement.error.clone(),
-        error_code: statement.error_code.clone(),
-        db_code: statement.db_code.clone(),
-        sqlstate: statement.sqlstate.clone(),
-        sql: sql.into(),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] migration deployment insert failed: {error:#}");
-    }
 }
 
 #[tauri::command]
@@ -1556,166 +625,23 @@ async fn execute_deployment_inner(
         return Err(AppError::bad_request(format!("deployment run could not be claimed exactly once: {error}")));
     }
 
-    let started = std::time::Instant::now();
-    let total = raw_statements.len();
-    let mut summary = execution_summary(run_key, actual_hash, total);
-    send_deployment_event(on_event, MigrationDeploymentEvent::Started {
-        run_key: run_key.into(), statement_total: total as u64, database: database.into(),
-    });
-    if cancel_rx.try_recv().is_ok() {
-        summary.cancelled = true;
-        summary.error = Some("deployment cancelled before acquiring a connection; no migration statement ran".into());
-        return finish_deployment(state, run_key, "execution_cancelled", started, summary, on_event).await;
-    }
-    let acquired = tokio::select! {
-        result = admin_for(state, session_id) => Some(result),
-        _ = &mut *cancel_rx => None,
-    };
-    let (_, mut admin) = match acquired {
-        Some(Ok(connection)) => connection,
-        Some(Err(error)) => {
-            summary.error = Some(format!("could not acquire the dedicated deployment connection: {error}"));
-            return finish_deployment(state, run_key, "execution_failed", started, summary, on_event).await;
+    run_statements(
+        state,
+        RunRequest {
+            mode: RunMode::Deployment,
+            session_id,
+            run_key,
+            engine: guard.engine,
+            target_schema: database,
+            sql_sha256: actual_hash,
+            raw_statements: &raw_statements,
+            metadata: &metadata,
+            cancel_key,
+            on_event,
         },
-        None => {
-            summary.cancelled = true;
-            summary.error = Some("deployment cancelled before acquiring a connection; no migration statement ran".into());
-            return finish_deployment(state, run_key, "execution_cancelled", started, summary, on_event).await;
-        },
-    };
-    let backend = tokio::select! {
-        result = admin.backend_id() => Some(result),
-        _ = &mut *cancel_rx => None,
-    };
-    match backend {
-        Some(Ok(id)) => summary.backend_id = Some(id),
-        Some(Err(error)) => {
-            let _ = admin.close_checked().await;
-            summary.error = Some(format!("could not identify the dedicated deployment backend: {error}"));
-            return finish_deployment(state, run_key, "execution_failed", started, summary, on_event).await;
-        },
-        None => {
-            let _ = admin.close_checked().await;
-            summary.cancelled = true;
-            summary.error = Some("deployment cancelled before selecting the target; no migration statement ran".into());
-            return finish_deployment(state, run_key, "execution_cancelled", started, summary, on_event).await;
-        },
-    }
-    let backend_id = summary.backend_id.expect("backend id was assigned");
-    send_deployment_event(on_event, MigrationDeploymentEvent::Backend { backend_id });
-    let select_target = match guard.engine {
-        Engine::Mysql => format!("USE {}", mysql_ident(database)),
-        Engine::Postgres => format!("SET search_path TO {}", pg_ident(database)),
-        _ => unreachable!("deployment engine was validated"),
-    };
-    state.kills.write().await.insert(cancel_key.into(), crate::state::KillHandle {
-        backend_id, fingerprint: crate::db::connection::statement_fingerprint(&select_target),
-    });
-    let selected = tokio::select! {
-        result = admin.drain(&select_target) => Some(result),
-        _ = &mut *cancel_rx => None,
-    };
-    match selected {
-        Some(Ok(_)) => { state.kills.write().await.remove(cancel_key); },
-        Some(Err(error)) => {
-            state.kills.write().await.remove(cancel_key);
-            let _ = admin.close_checked().await;
-            summary.error = Some(format!("could not select reviewed deployment target {database}: {error}"));
-            return finish_deployment(state, run_key, "execution_failed", started, summary, on_event).await;
-        },
-        None => {
-            crate::commands::query::stop_in_flight(session_id, cancel_key, &state.sessions, &state.kills, &state.ch_kills).await;
-            let _ = admin.close_checked().await;
-            summary.cancelled = true;
-            summary.error = Some("deployment cancelled while selecting the target; no migration statement ran".into());
-            return finish_deployment(state, run_key, "execution_cancelled", started, summary, on_event).await;
-        },
-    }
-
-    for (index, (statement_sql, input)) in raw_statements.iter().zip(&metadata).enumerate() {
-        if cancel_rx.try_recv().is_ok() {
-            summary.cancelled = true;
-            summary.error = Some(format!("cancelled before statement {}; committed statements were not rolled back", index + 1));
-            break;
-        }
-        let statement_started = std::time::Instant::now();
-        let statement_started_at = crate::commands::audit::lifecycle_now();
-        state.kills.write().await.insert(cancel_key.into(), crate::state::KillHandle {
-            backend_id, fingerprint: crate::db::connection::statement_fingerprint(statement_sql),
-        });
-        let outcome = tokio::select! {
-            result = admin.drain(statement_sql) => Some(result),
-            _ = &mut *cancel_rx => None,
-        };
-        let number = index as u64 + 1;
-        let statement = match outcome {
-            Some(Ok(rows)) => {
-                state.kills.write().await.remove(cancel_key);
-                summary.executed += 1;
-                MigrationStatementExecution {
-                    number, line: input.line, ms: statement_started.elapsed().as_millis() as u64,
-                    rows_affected: rows, ok: true, error: None,
-                    error_code: String::new(), db_code: String::new(), sqlstate: String::new(),
-                }
-            },
-            Some(Err(error)) => {
-                state.kills.write().await.remove(cancel_key);
-                summary.failed += 1;
-                let error = AppError::from(error);
-                MigrationStatementExecution {
-                    number, line: input.line, ms: statement_started.elapsed().as_millis() as u64,
-                    rows_affected: 0, ok: false, error: Some(error.display()),
-                    error_code: error.code.as_str().into(),
-                    db_code: error.db_code.unwrap_or_default(), sqlstate: error.sqlstate.unwrap_or_default(),
-                }
-            },
-            None => {
-                crate::commands::query::stop_in_flight(session_id, cancel_key, &state.sessions, &state.kills, &state.ch_kills).await;
-                summary.cancelled = true;
-                summary.unknown += 1;
-                MigrationStatementExecution {
-                    number, line: input.line, ms: statement_started.elapsed().as_millis() as u64,
-                    rows_affected: 0, ok: false,
-                    error: Some("cancellation requested before this statement completed; its server outcome is unknown and no rollback is claimed".into()),
-                    error_code: crate::apperror::ErrorCode::Cancelled.as_str().into(),
-                    db_code: String::new(), sqlstate: String::new(),
-                }
-            },
-        };
-        if !statement.ok && summary.error.is_none() { summary.error = statement.error.clone(); }
-        audit_deployment_statement(
-            state, run_key, session_id, guard.engine, database, &statement, total, statement_sql, statement_started_at,
-        ).await;
-        summary.not_started = (total - index - 1) as u64;
-        send_deployment_event(on_event, MigrationDeploymentEvent::Statement {
-            statement: statement.clone(), committed: summary.executed, unknown: summary.unknown,
-            failed: summary.failed, not_started: summary.not_started,
-        });
-        summary.statements.push(statement);
-        if summary.cancelled || summary.failed > 0 { break; }
-        if cancel_rx.try_recv().is_ok() {
-            summary.cancelled = true;
-            summary.error = Some(format!("cancelled after statement {number}; committed statements were not rolled back"));
-            break;
-        }
-    }
-    if !summary.cancelled && summary.failed == 0 && summary.executed as usize == total {
-        summary.ok = true;
-        summary.error = None;
-    } else if summary.error.is_none() {
-        summary.error = Some(format!("deployment stopped after {}/{} statements; committed work was not rolled back", summary.executed, total));
-    }
-    if let Err(error) = admin.close_checked().await {
-        summary.ok = false;
-        let message = format!("dedicated deployment connection could not be closed cleanly: {error}");
-        summary.error = Some(match summary.error.take() {
-            Some(previous) => format!("{previous}; {message}"),
-            None => message,
-        });
-    }
-    let status = if summary.cancelled { "execution_cancelled" }
-        else if summary.ok { "executed" } else { "execution_failed" };
-    finish_deployment(state, run_key, status, started, summary, on_event).await
+        cancel_rx,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1739,28 +665,65 @@ pub async fn migration_rehearsal_create(
 #[tauri::command]
 pub async fn migration_rehearsal_cleanup(
     run_key: String,
+    session_id: Option<Uuid>,
     state: State<'_, AppState>,
 ) -> Result<MigrationScratchRecord, AppError> {
-    cleanup_scratch(&state, &run_key).await
+    cleanup_scratch_with_session(&state, &run_key, session_id).await
 }
 
 pub(crate) async fn cleanup_scratch(state: &AppState, run_key: &str) -> Result<MigrationScratchRecord, AppError> {
+    cleanup_scratch_with_session(state, run_key, None).await
+}
+
+pub(crate) async fn cleanup_scratch_with_session(
+    state: &AppState,
+    run_key: &str,
+    override_session_id: Option<Uuid>,
+) -> Result<MigrationScratchRecord, AppError> {
     let record = scratch_record(state, run_key).await?;
-    let session_id = Uuid::parse_str(&record.session_id)
+    let recorded_session_id = Uuid::parse_str(&record.session_id)
         .map_err(|_| AppError::local("scratch record has an invalid session id"))?;
-    let job_key = crate::state::ext_job_key(session_id, run_key);
+    let job_key = crate::state::ext_job_key(recorded_session_id, run_key);
     if state.ext_jobs.read().await.contains_key(&job_key) {
         return Err(AppError::bad_request("scratch work is still running; cancel it before cleanup"));
     }
-    let guard = state.session_meta.read().await.get(&session_id).cloned()
-        .ok_or_else(|| AppError::new(crate::apperror::ErrorCode::NotFound,
-            format!("reconnect the rehearsal session to clean {0}", record.name)))?;
+    let (session_id, guard) = if let Some(guard) = state.session_meta.read().await.get(&recorded_session_id).cloned() {
+        (recorded_session_id, guard)
+    } else if let Some(override_sid) = override_session_id {
+        let override_job_key = crate::state::ext_job_key(override_sid, run_key);
+        if state.ext_jobs.read().await.contains_key(&override_job_key) {
+            return Err(AppError::bad_request("scratch work is still running; cancel it before cleanup"));
+        }
+        let record_conn_id = Uuid::parse_str(&record.connection_id).ok();
+        let override_conn_id = state.session_starts.read().await
+            .get(&override_sid)
+            .map(|s| s.connection_id);
+        if record_conn_id.is_none() || override_conn_id != record_conn_id {
+            return Err(AppError::guard(
+                "cleanup session does not match the scratch rehearsal's physical connection",
+            ));
+        }
+        let guard = state.session_meta.read().await.get(&override_sid).cloned()
+            .ok_or_else(|| AppError::new(
+                crate::apperror::ErrorCode::NotFound,
+                format!("reconnect the rehearsal session to clean {}", record.name),
+            ))?;
+        (override_sid, guard)
+    } else {
+        return Err(AppError::new(
+            crate::apperror::ErrorCode::NotFound,
+            format!("reconnect the rehearsal session to clean {}", record.name),
+        ));
+    };
     scratch_guard(&guard)?;
     let engine = match record.engine.as_str() {
         "mysql" => Engine::Mysql,
         "postgres" => Engine::Postgres,
         _ => return Err(AppError::local("scratch record has an unsupported engine")),
     };
+    if guard.engine != engine {
+        return Err(AppError::bad_request("cleanup session engine does not match the scratch record"));
+    }
     state.guard_statement(&session_id, &scratch_drop_sql(engine, &record.name)).await?;
     let (_, mut admin) = match admin_for(state, session_id).await {
         Ok(connection) => connection,
@@ -1795,8 +758,12 @@ pub async fn migration_scratch_list(
 
 #[cfg(test)]
 mod tests {
+    use super::clone::{clone_statements, mysql_ident, pg_ident};
+    use super::lexer::{migration_tokens, MigrationToken};
+    use super::runner::{execution_summary, finalize_execution_counts};
     use super::*;
     use crate::state::SessionGuard;
+    use sqlx::{AssertSqlSafe, SqlSafeStr};
     use std::collections::HashMap;
 
     async fn state_with(engine: Engine, environment: &str, read_only: bool, allow_ddl: bool) -> (AppState, Uuid) {
@@ -2098,6 +1065,78 @@ mod tests {
 
         let unclosed = r#"ALTER TABLE orders ADD COLUMN note text DEFAULT E'\'"#;
         assert!(migration_tokens(Engine::Postgres, unclosed).is_err());
+    }
+
+    #[test]
+    fn mysql_backtick_identifier_does_not_treat_backslash_as_escape() {
+        let sql = r#"ALTER TABLE `orders\` ADD COLUMN note text"#;
+        let tokens = migration_tokens(Engine::Mysql, sql).expect("valid backtick ending with backslash");
+        assert!(tokens.iter().any(|t| matches!(t, MigrationToken::Word(w) if w == "ADD")));
+
+        // Smuggling a forbidden keyword after a backtick identifier ending in `\`
+        // must NOT be hidden inside the identifier.
+        let smuggled = r#"CREATE TABLE `t\` AS SELECT 1"#;
+        let input = MigrationStatementInput {
+            kind: "create-table".into(),
+            line: 1,
+            table: Some("t".into()),
+            supported: true,
+            summary: "create".into(),
+            destructive: false,
+            lossy: false,
+            cost: None,
+        };
+        let err = validate_rehearsal_statement(Engine::Mysql, smuggled, &input).unwrap_err();
+        assert!(err.message.contains("SELECT"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn cleanup_fallback_verifies_override_session_connection_identity() {
+        let (state, old_sid) = state_with(Engine::Mysql, "dev", false, true).await;
+        let conn_a = crate::db::types::ConnectionConfig::new(Engine::Mysql, "conn-a");
+        let conn_b = crate::db::types::ConnectionConfig::new(Engine::Mysql, "conn-b");
+        state.session_starts.write().await.insert(old_sid, crate::commands::audit::session_start(&conn_a));
+
+        let run_key = Uuid::new_v4().to_string();
+        insert_scratch(&state, &run_key, old_sid, Engine::Mysql, "txui_mig_fallback").await.unwrap();
+        scratch_status(&state, &run_key, "active", None).await.unwrap();
+
+        // Simulate disconnect of original session.
+        state.session_meta.write().await.remove(&old_sid);
+        state.session_starts.write().await.remove(&old_sid);
+
+        // Without override session -> NotFound.
+        let missing = cleanup_scratch_with_session(&state, &run_key, None).await.unwrap_err();
+        assert_eq!(missing.code, crate::apperror::ErrorCode::NotFound);
+
+        // Override session pointing at a DIFFERENT physical connection -> GuardRefused.
+        let wrong_sid = Uuid::new_v4();
+        state.session_meta.write().await.insert(wrong_sid, SessionGuard::from_config(&conn_b));
+        state.session_starts.write().await.insert(wrong_sid, crate::commands::audit::session_start(&conn_b));
+        let refused = cleanup_scratch_with_session(&state, &run_key, Some(wrong_sid)).await.unwrap_err();
+        assert_eq!(refused.code, crate::apperror::ErrorCode::GuardRefused);
+        assert_eq!(scratch_record(&state, &run_key).await.unwrap().status, "active");
+
+        // Override session pointing at the SAME physical connection passes session/guard checks
+        // (and here reaches admin_for, which fails cleanly with cleanup_failed because no pool is attached).
+        let reconnected_sid = Uuid::new_v4();
+        state.session_meta.write().await.insert(reconnected_sid, SessionGuard::from_config(&conn_a));
+        state.session_starts.write().await.insert(reconnected_sid, crate::commands::audit::session_start(&conn_a));
+        let err = cleanup_scratch_with_session(&state, &run_key, Some(reconnected_sid)).await.unwrap_err();
+        assert!(err.message.contains("txui_mig_fallback"), "{err}");
+        assert_eq!(scratch_record(&state, &run_key).await.unwrap().status, "cleanup_failed");
+    }
+
+    #[tokio::test]
+    async fn create_scratch_marks_failed_when_admin_for_fails() {
+        let (state, sid) = state_with(Engine::Mysql, "dev", false, true).await;
+        let run_key = Uuid::new_v4().to_string();
+        let (_tx, mut rx) = tokio::sync::oneshot::channel();
+        // No LiveSession in state.sessions -> admin_for fails after insert_scratch('creating').
+        let _ = create_scratch_named(&state, sid, &run_key, "txui_mig_no_pool", &mut rx).await.unwrap_err();
+        let rec = scratch_record(&state, &run_key).await.unwrap();
+        assert_eq!(rec.status, "failed", "must not remain stuck in 'creating'");
+        assert!(rec.error.is_some());
     }
 
     #[test]

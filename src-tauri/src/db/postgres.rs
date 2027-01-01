@@ -4,7 +4,7 @@ use sqlx::{PgPool, Row as SqlxRow, Column, TypeInfo};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use std::time::Instant;
 
-use super::types::{ColumnInfo, ConnectionConfig, LiveSession, PingResult, QueryResult, Row, SchemaNode, SpatialColumn, SslMode};
+use super::types::{ConnectionConfig, LiveSession, PingResult, QueryResult, SchemaNode, SpatialColumn, SslMode};
 use std::collections::HashMap;
 
 fn build_options(
@@ -65,17 +65,40 @@ fn build_options(
     }
 
     // Startup params: server-validated — an unknown key fails the connect with
-    // a clear server error, which is the desired feedback.
+    // a clear server error, which is the desired feedback. When `read_only` is
+    // enabled, strip any attempt to disable `default_transaction_read_only` and
+    // always enforce it last.
     for (k, v) in &config.extra_params {
-        if !k.is_empty() {
-            opts = opts.options([(k, v)]);
+        if k.is_empty() {
+            continue;
         }
+        if config.read_only {
+            let key_lower = k.trim().to_ascii_lowercase();
+            if key_lower == "default_transaction_read_only"
+                || (key_lower == "options" && v.to_ascii_lowercase().contains("transaction_read_only"))
+            {
+                log::warn!("skipping extra_params `{k}` on read-only PostgreSQL connection");
+                continue;
+            }
+        }
+        opts = opts.options([(k, v)]);
     }
-    if config.read_only && !config.extra_params.contains_key("default_transaction_read_only") {
+    if config.read_only {
         opts = opts.options([("default_transaction_read_only", "on")]);
     }
 
     Ok(opts)
+}
+
+/// Guard `init_sql` with the same read-only and prod rules enforced on user
+/// statements so an `init_sql` cannot silently execute writes on a read-only
+/// connection or destructive DDL on prod.
+fn init_sql_allowed(config: &ConnectionConfig, sql: &str) -> std::result::Result<(), String> {
+    if config.read_only && crate::sqlguard::is_write_for(Some(super::types::Engine::Postgres), sql) {
+        return Err("connection is read-only — write init_sql rejected".into());
+    }
+    let guard = crate::state::SessionGuard::from_config(config);
+    crate::sqlguard::check_prod_limits(&guard, sql)
 }
 
 /// Warm-pool floor for SESSION pools only — see the MySQL twin
@@ -110,7 +133,15 @@ fn pool_options(
     max_connections: u32,
     min_connections: u32,
 ) -> sqlx::postgres::PgPoolOptions {
-    let init_sql = config.init_sql.clone();
+    let init_sql = config.init_sql.as_deref().filter(|s| !s.trim().is_empty()).and_then(|sql| {
+        match init_sql_allowed(config, sql) {
+            Ok(()) => Some(sql.to_string()),
+            Err(reason) => {
+                log::warn!("skipping init_sql: {reason}");
+                None
+            }
+        }
+    });
     let stmt_timeout = config.statement_timeout_secs.filter(|s| *s > 0);
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(max_connections.max(1))
@@ -183,9 +214,11 @@ pub async fn ping(config: &ConnectionConfig, password: Option<String>) -> PingRe
         Ok(pool) => {
             let version: Result<String, _> = sqlx::query_scalar("SELECT version()")
                 .fetch_one(&pool).await;
+            let latency_ms = start.elapsed().as_millis() as u64;
+            pool.close().await;
             PingResult {
                 ok: true,
-                latency_ms: start.elapsed().as_millis() as u64,
+                latency_ms,
                 server_version: version.ok(),
                 error: None,
             }
@@ -221,93 +254,36 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     use futures_util::TryStreamExt;
-    let start = Instant::now();
 
     // Single-pass execution: the stream yields rows for result sets and a
     // summary (rows_affected) for DML — never runs the statement twice.
+    // Per-SET column capture, row/byte capping, and multi-set finalization are
+    // handled by the shared `MultiSetCollector` in `db/util.rs`.
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(executor);
-    let mut affected: Option<u64> = None;
-    // execution_ms = time until the FIRST row (or stream completion for
-    // non-SELECT); fetch_ms = the rest of the stream + decode.
-    let mut first_row_ms: Option<u64> = None;
-    // Per-SET column capture, not per-statement: a multi-statement batch
-    // (`USE db; SELECT …` from the editor) hands every set its own column
-    // metadata, and decoding a later set against the FIRST set's capture
-    // padded short rows with fabricated NULLs and silently dropped extra
-    // columns. A row whose column list differs starts a new set.
-    let mut sets: Vec<(Vec<ColumnInfo>, Vec<Row>)> = Vec::new();
-    let mut set_complete = false;
-    let mut total_rows = 0usize;
-    let mut total_bytes = 0usize;
-    let mut truncated = false;
+    let mut collector = super::util::MultiSetCollector::<()>::new(max_rows);
     while let Some(item) = stream.try_next().await? {
         match item {
-            sqlx::Either::Left(done) => {
-                affected = Some(affected.unwrap_or(0) + done.rows_affected());
-                set_complete = sets.last().is_some_and(|(_, rows)| !rows.is_empty());
-            }
+            sqlx::Either::Left(done) => collector.on_done(done.rows_affected()),
             sqlx::Either::Right(row) => {
-                if first_row_ms.is_none() {
-                    first_row_ms = Some(start.elapsed().as_millis() as u64);
-                }
-                if set_complete || sets.last().is_none_or(|(cols, _)| !same_columns(cols, &row)) {
-                    set_complete = false;
-                    sets.push((row.columns().iter().map(|c| ColumnInfo {
-                        name:      c.name().to_string(),
-                        type_name: c.type_info().name().to_string(),
-                        nullable:  true,
-                    }).collect(), Vec::new()));
-                }
-                // The cap counts the TOTAL across sets. The first set stays at
-                // the top level for compatibility; additional sets follow.
-                if max_rows.is_some_and(|cap| total_rows >= cap) {
-                    truncated = true;
+                let cols = row.columns().iter().map(|c| (c.name(), c.type_info().name()));
+                let keep_going = collector.push_row(
+                    cols,
+                    |_| (),
+                    |columns, _| {
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, col)| json_from_pg_row(&row, i, &col.type_name))
+                            .collect()
+                    },
+                );
+                if !keep_going {
                     break;
                 }
-                let (columns, _) = sets.last().expect("a row always has a set");
-                let decoded: Row = columns.iter().enumerate().map(|(i, col)| {
-                    json_from_pg_row(&row, i, &col.type_name)
-                }).collect();
-                total_bytes += crate::db::types::row_bytes(&decoded);
-                if total_bytes > crate::db::types::MAX_RESULT_BYTES {
-                    truncated = true;
-                    break;
-                }
-                let (_, rows) = sets.last_mut().expect("a row always has a set");
-                rows.push(decoded);
-                total_rows += 1;
             }
         }
     }
-    let execution_ms = first_row_ms.unwrap_or_else(|| start.elapsed().as_millis() as u64);
-
-    let fetch_ms = start.elapsed().as_millis() as u64 - execution_ms;
-    let mut result_sets: Vec<QueryResult> = sets.into_iter()
-        .filter(|(cols, _)| !cols.is_empty())
-        .map(|(columns, rows)| QueryResult {
-            result_sets: vec![], columns, rows, rows_affected: None,
-            execution_ms, fetch_ms, warnings: vec![], truncated, geo_bbox: None,
-        })
-        .collect();
-    if !result_sets.is_empty() {
-        let mut first = result_sets.remove(0);
-        first.result_sets = result_sets;
-        return Ok(first);
-    }
-    Ok(QueryResult { result_sets: vec![],
-        columns: vec![], rows: vec![], rows_affected: affected,
-        execution_ms, fetch_ms: 0, warnings: vec![], truncated: false, geo_bbox: None,
-    })
-}
-
-/// Same column list as the current set's capture? Compared per row: a
-/// multi-set statement's later sets must never decode against an earlier
-/// set's metadata.
-fn same_columns(cols: &[ColumnInfo], row: &sqlx::postgres::PgRow) -> bool {
-    let rc = row.columns();
-    cols.len() == rc.len()
-        && cols.iter().zip(rc.iter())
-            .all(|(a, c)| a.name == c.name() && a.type_name == c.type_info().name())
+    Ok(collector.finish())
 }
 
 pub fn json_from_row_pub(row: &sqlx::postgres::PgRow, i: usize, type_name: &str) -> serde_json::Value {
@@ -959,12 +935,38 @@ async fn spatial_columns(pool: &PgPool, schema: &str, table: &str) -> HashMap<St
     out
 }
 
+/// PostgreSQL reserved keywords (SQL standard + PG reserved table) that must
+/// always be double-quoted when emitted as identifiers.
+fn is_pg_reserved_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "all" | "analyse" | "analyze" | "and" | "any" | "array" | "as" | "asc"
+            | "asymmetric" | "authorization" | "binary" | "both" | "case" | "cast"
+            | "check" | "collate" | "collation" | "column" | "concurrently" | "constraint"
+            | "create" | "cross" | "current_catalog" | "current_date" | "current_role"
+            | "current_schema" | "current_time" | "current_timestamp" | "current_user"
+            | "default" | "deferrable" | "desc" | "distinct" | "do" | "else" | "end"
+            | "except" | "false" | "fetch" | "for" | "foreign" | "freeze" | "from"
+            | "full" | "grant" | "group" | "having" | "ilike" | "in" | "initially"
+            | "inner" | "intersect" | "into" | "is" | "isnull" | "join" | "lateral"
+            | "leading" | "left" | "like" | "limit" | "localtime" | "localtimestamp"
+            | "natural" | "not" | "notnull" | "null" | "offset" | "on" | "only" | "or"
+            | "order" | "outer" | "overlaps" | "placing" | "primary" | "references"
+            | "returning" | "right" | "select" | "session_user" | "similar" | "some"
+            | "symmetric" | "system_user" | "table" | "tablesample" | "then" | "to"
+            | "trailing" | "true" | "union" | "unique" | "user" | "using" | "variadic"
+            | "verbose" | "when" | "where" | "window" | "with"
+    )
+}
+
 /// Quote an identifier for DDL output, matching PostgreSQL's own rules: bare
-/// lowercase identifiers stay unquoted, anything else gets double quotes.
+/// non-reserved lowercase identifiers stay unquoted, anything else (including
+/// reserved keywords) gets double quotes.
 fn quote_ident(name: &str) -> String {
     let plain = !name.is_empty()
         && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !is_pg_reserved_keyword(name);
     if plain { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
@@ -2048,5 +2050,29 @@ mod driver_correctness_tests {
 
         // max_connections is floored at 1 — pool_max 0 must not be undialable.
         assert_eq!(pool_options(&cfg, 0, 0).get_max_connections(), 1);
+    }
+
+    #[test]
+    fn quote_ident_quotes_reserved_keywords_and_special_names() {
+        assert_eq!(quote_ident("orders"), "orders");
+        assert_eq!(quote_ident("txui_demo"), "txui_demo");
+        assert_eq!(quote_ident("order"), "\"order\"");
+        assert_eq!(quote_ident("user"), "\"user\"");
+        assert_eq!(quote_ident("select"), "\"select\"");
+        assert_eq!(quote_ident("MixedCase"), "\"MixedCase\"");
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn init_sql_respects_read_only_and_prod_limits() {
+        let mut ro = ConnectionConfig::new(Engine::Postgres, "ro");
+        ro.read_only = true;
+        assert!(init_sql_allowed(&ro, "SELECT 1").is_ok());
+        assert!(init_sql_allowed(&ro, "SET default_transaction_read_only = off").is_err());
+        assert!(init_sql_allowed(&ro, "DELETE FROM orders WHERE id = 1").is_err());
+
+        let mut prod = ConnectionConfig::new(Engine::Postgres, "prod");
+        prod.environment = Some("prod".into());
+        assert!(init_sql_allowed(&prod, "DROP TABLE orders").is_err());
     }
 }

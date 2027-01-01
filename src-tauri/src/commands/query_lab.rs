@@ -1,17 +1,29 @@
-use std::time::{Duration, Instant};
+mod audit;
+mod conn;
+mod rewrite;
 
-use futures_util::TryStreamExt;
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, Connection};
 use uuid::Uuid;
 
-use crate::apperror::{AppError, ErrorCode};
-use crate::db::types::{Engine, LiveSession, QueryResult};
+use crate::apperror::AppError;
+use crate::db::types::{Engine, LiveSession};
 use crate::state::AppState;
 
+use audit::{effective_database, run_tracked_lab_job, LabAuditMeta};
+use conn::{
+    cancel_pg_backend_best_effort, estimated, is_cancel_or_timeout, pg_statement, plan_text,
+    LabConnection,
+};
+pub use rewrite::{
+    execute_benchmark, execute_rewrite, QueryLabBenchmarkInput, QueryLabBenchmarkResponse,
+    QueryLabRewriteInput, QueryLabRewriteResponse,
+};
+#[cfg(test)]
+use rewrite::QueryLabRewriteCandidateInput;
+
 const MAX_QUERY_LAB_SQL_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PLAN_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,45 +114,6 @@ struct ValidatedInput {
     timeout_ms: u64,
     engine: Engine,
     execution_database: String,
-}
-
-struct CaptureParts {
-    estimated_plan: QueryLabPlanEvidence,
-    measured_plan: Option<QueryLabPlanEvidence>,
-    version: String,
-    backend_id: u64,
-    settings: Vec<QueryLabSetting>,
-}
-
-fn plan_text(result: &QueryResult) -> Result<String, AppError> {
-    let text = result.rows.iter()
-        .filter_map(|row| row.last())
-        .map(|value| match value {
-            serde_json::Value::String(text) => text.clone(),
-            other => serde_json::to_string(other).unwrap_or_default(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.is_empty() {
-        return Err(AppError::local("Query Lab received an empty plan"));
-    }
-    if text.len() > MAX_PLAN_BYTES {
-        return Err(AppError::local("Query Lab plan exceeds the 4 MiB evidence limit"));
-    }
-    Ok(text)
-}
-
-fn estimated(label: &str, format: &str, content: String, elapsed_ms: u64) -> QueryLabPlanEvidence {
-    QueryLabPlanEvidence { label: label.into(), format: format.into(), content, elapsed_ms, elapsed_us: None }
-}
-
-fn estimated_precise(label: &str, format: &str, content: String, started: Instant) -> QueryLabPlanEvidence {
-    let elapsed = started.elapsed();
-    QueryLabPlanEvidence {
-        label: label.into(), format: format.into(), content,
-        elapsed_ms: elapsed.as_millis() as u64,
-        elapsed_us: Some(elapsed.as_micros() as u64),
-    }
 }
 
 async fn validated_migration_scratch(
@@ -273,242 +246,6 @@ async fn validate_input(input: &QueryLabBaselineInput, state: &AppState) -> Resu
     })
 }
 
-async fn mysql_statement(
-    conn: &mut sqlx::MySqlConnection,
-    sql: &str,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<QueryResult, AppError> {
-    tokio::select! {
-        result = crate::db::mysql::execute(conn, sql) => result.map_err(Into::into),
-        _ = cancel => Err(AppError::new(ErrorCode::Cancelled, "Query Lab baseline was cancelled")),
-    }
-}
-
-async fn pg_statement(
-    conn: &mut sqlx::PgConnection,
-    sql: &str,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<QueryResult, AppError> {
-    tokio::select! {
-        result = crate::db::postgres::execute(conn, sql) => result.map_err(Into::into),
-        _ = cancel => Err(AppError::new(ErrorCode::Cancelled, "Query Lab baseline was cancelled")),
-    }
-}
-
-async fn mysql_measured_statement(
-    conn: &mut sqlx::MySqlConnection,
-    sql: &str,
-    timeout_ms: u64,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<QueryResult, AppError> {
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), mysql_statement(conn, sql, cancel)).await {
-        Ok(result) => result,
-        Err(_) => Err(AppError::new(ErrorCode::Timeout, "Query Lab measured plan exceeded its timeout")),
-    }
-}
-
-async fn pg_measured_statement(
-    conn: &mut sqlx::PgConnection,
-    sql: &str,
-    timeout_ms: u64,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<QueryResult, AppError> {
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), pg_statement(conn, sql, cancel)).await {
-        Ok(result) => result,
-        Err(_) => Err(AppError::new(ErrorCode::Timeout, "Query Lab measured plan exceeded its timeout")),
-    }
-}
-
-fn is_cancel_or_timeout(error: &AppError) -> bool {
-    matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout)
-}
-
-async fn cancel_mysql_backend_best_effort(pool: &sqlx::MySqlPool, backend_id: u64) {
-    if backend_id == 0 {
-        return;
-    }
-    let sql = format!("KILL QUERY {backend_id}");
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        sqlx::query(AssertSqlSafe(sql)).execute(pool),
-    ).await;
-}
-
-async fn cancel_pg_backend_best_effort(pool: &sqlx::PgPool, backend_id: u64) {
-    let Ok(pid) = i32::try_from(backend_id) else { return };
-    if pid <= 0 {
-        return;
-    }
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        sqlx::query("SELECT pg_cancel_backend($1)").bind(pid).execute(pool),
-    ).await;
-}
-
-async fn cancel_session_backend_best_effort(state: &AppState, session_id: Uuid, backend_id: u64) {
-    let Ok(session) = crate::db::connection::get_session_pub(session_id, &state.sessions).await else {
-        return;
-    };
-    match session.as_ref() {
-        LiveSession::Mysql(pool) => cancel_mysql_backend_best_effort(pool, backend_id).await,
-        LiveSession::Postgres(pool) => cancel_pg_backend_best_effort(pool, backend_id).await,
-        _ => {}
-    }
-}
-
-async fn mysql_capture(
-    input: &QueryLabBaselineInput,
-    pool: &sqlx::MySqlPool,
-    validated: &ValidatedInput,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<CaptureParts, AppError> {
-    let mut conn = pool.acquire().await.map_err(|error| AppError::local(format!("Query Lab could not acquire its dedicated connection: {error}")))?.detach();
-    let maria = "mariadb";
-    let version = sqlx::query_scalar::<_, String>("SELECT VERSION()")
-        .fetch_one(&mut conn).await?;
-    let is_maria = version.to_lowercase().contains(maria);
-    let previous_timeout = if is_maria {
-        sqlx::query_scalar::<_, f64>("SELECT @@max_statement_time").fetch_one(&mut conn).await?
-    } else {
-        sqlx::query_scalar::<_, f64>("SELECT CAST(@@max_execution_time AS DOUBLE)").fetch_one(&mut conn).await? / 1000.0
-    };
-    let backend_id = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
-        .fetch_one(&mut conn).await?;
-    let result: Result<CaptureParts, AppError> = async {
-        crate::db::mysql::execute(&mut conn, &format!("USE `{}`", validated.execution_database.replace('`', "``"))).await?;
-        let buffer_pool = sqlx::query_scalar::<_, Option<String>>("SELECT CAST(@@innodb_buffer_pool_size AS CHAR)")
-            .fetch_one(&mut conn).await?;
-        if is_maria {
-            crate::db::mysql::execute(&mut conn, &format!("SET SESSION max_statement_time={}", validated.timeout_ms as f64 / 1000.0)).await?;
-        } else {
-            crate::db::mysql::execute(&mut conn, &format!("SET SESSION max_execution_time={}", validated.timeout_ms)).await?;
-        }
-        let started = Instant::now();
-        let estimated_result = mysql_statement(&mut conn, &format!("EXPLAIN FORMAT=JSON {}", input.sql), cancel).await?;
-        let estimated_plan = estimated("estimated", "json", plan_text(&estimated_result)?, started.elapsed().as_millis() as u64);
-        let measured_plan = if input.execution_mode == "measured" {
-            let (_, explain) = crate::commands::quality::mysql_analyze_statements(&version, &input.sql, validated.timeout_ms);
-            let started = Instant::now();
-            let measured = mysql_measured_statement(&mut conn, &explain, validated.timeout_ms, cancel).await?;
-            Some(estimated("executed_query", if is_maria { "json" } else { "text" }, plan_text(&measured)?, started.elapsed().as_millis() as u64))
-        } else {
-            None
-        };
-        Ok(CaptureParts {
-            estimated_plan,
-            measured_plan,
-            version: version.clone(),
-            backend_id,
-            settings: vec![
-                QueryLabSetting { name: "innodb_buffer_pool_size".into(), value: buffer_pool },
-                QueryLabSetting { name: if is_maria { "max_statement_time".into() } else { "max_execution_time".into() }, value: Some(validated.timeout_ms.to_string()) },
-            ],
-        })
-    }.await;
-    if let Err(error) = result {
-        if is_cancel_or_timeout(&error) {
-            cancel_mysql_backend_best_effort(pool, backend_id).await;
-            drop(conn);
-            return Err(error);
-        }
-        let _ = conn.close().await;
-        return Err(error);
-    }
-    let restored = async {
-        let seconds = previous_timeout;
-        if version.to_lowercase().contains(maria) {
-            crate::db::mysql::execute(&mut conn, &format!("SET SESSION max_statement_time={seconds}")).await?;
-        } else {
-            crate::db::mysql::execute(&mut conn, &format!("SET SESSION max_execution_time={}", (seconds * 1000.0) as u64)).await?;
-        }
-        Ok::<(), AppError>(())
-    }.await;
-    let closed = conn.close().await.is_ok();
-    let mut parts = result?;
-    if restored.is_err() || !closed {
-        return Err(AppError::local("Query Lab connection cleanup was incomplete"));
-    }
-    parts.settings.push(QueryLabSetting { name: "cleanup".into(), value: Some("timeout restored and dedicated connection closed".into()) });
-    Ok(parts)
-}
-
-fn pg_option_fallback_sql(error_message: &str, sql: &str) -> Option<String> {
-    error_message.contains("EXPLAIN option")
-        .then(|| format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"))
-}
-
-async fn pg_capture(
-    input: &QueryLabBaselineInput,
-    pool: &sqlx::PgPool,
-    validated: &ValidatedInput,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<CaptureParts, AppError> {
-    let mut conn = pool.acquire().await.map_err(|error| AppError::local(format!("Query Lab could not acquire its dedicated connection: {error}")))?.detach();
-    let version = sqlx::query_scalar::<_, String>("SELECT version()")
-        .fetch_one(&mut conn).await?;
-    let previous_timeout = sqlx::query_scalar::<_, String>("SHOW statement_timeout")
-        .fetch_one(&mut conn).await?;
-    let backend_id = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
-        .fetch_one(&mut conn).await? as u64;
-    let result: Result<CaptureParts, AppError> = async {
-        crate::db::postgres::execute(&mut conn, &format!("SET search_path TO \"{}\"", validated.execution_database.replace('"', "\"\""))).await?;
-        crate::db::postgres::execute(&mut conn, &format!("SET statement_timeout = {}", validated.timeout_ms)).await?;
-        let started = Instant::now();
-        let estimated_result = pg_statement(&mut conn, &format!("EXPLAIN (FORMAT JSON) {}", input.sql), cancel).await?;
-        let estimated_plan = estimated("estimated", "json", plan_text(&estimated_result)?, started.elapsed().as_millis() as u64);
-        let measured_plan = if input.execution_mode == "measured" {
-            let started = Instant::now();
-            let full = format!("EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS) {}", input.sql);
-            let measured = match pg_measured_statement(&mut conn, &full, validated.timeout_ms, cancel).await {
-                Err(error) if let Some(fallback) = pg_option_fallback_sql(&error.message, &input.sql) => {
-                    pg_measured_statement(&mut conn, &fallback, validated.timeout_ms, cancel).await?
-                }
-                other => other?,
-            };
-            Some(estimated("executed_query", "json", plan_text(&measured)?, started.elapsed().as_millis() as u64))
-        } else {
-            None
-        };
-        let settings = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT current_setting('shared_buffers'), current_setting('work_mem'), current_setting('effective_cache_size')",
-        ).fetch_one(&mut conn).await?;
-        Ok(CaptureParts {
-            estimated_plan,
-            measured_plan,
-            version,
-            backend_id,
-            settings: vec![
-                QueryLabSetting { name: "shared_buffers".into(), value: Some(settings.0) },
-                QueryLabSetting { name: "work_mem".into(), value: Some(settings.1) },
-                QueryLabSetting { name: "effective_cache_size".into(), value: Some(settings.2) },
-                QueryLabSetting { name: "statement_timeout".into(), value: Some(validated.timeout_ms.to_string()) },
-            ],
-        })
-    }.await;
-    let mut parts = match result {
-        Ok(parts) => parts,
-        Err(error) => {
-            if is_cancel_or_timeout(&error) {
-                cancel_pg_backend_best_effort(pool, backend_id).await;
-                drop(conn);
-                return Err(error);
-            }
-            let _ = sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-                .bind(previous_timeout).execute(&mut conn).await;
-            let _ = conn.close().await;
-            return Err(error);
-        }
-    };
-    let restored = sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-        .bind(previous_timeout).execute(&mut conn).await;
-    let closed = conn.close().await.is_ok();
-    if restored.is_err() || !closed {
-        return Err(AppError::local("Query Lab connection cleanup was incomplete"));
-    }
-    parts.settings.push(QueryLabSetting { name: "cleanup".into(), value: Some("statement_timeout restored and dedicated connection closed".into()) });
-    Ok(parts)
-}
-
 fn comparison_policy(index_evidence_mode: &str) -> String {
     match index_evidence_mode {
         "hypothetical" => "Hypothetical index: plan/cost evidence only; measured runtime comparison is forbidden".into(),
@@ -536,12 +273,53 @@ async fn baseline_inner(
     cancel: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<QueryLabBaselineResponse, AppError> {
     let validated = validate_input(&input, state).await?;
-    let session = crate::db::connection::get_session_pub(input.session_id, &state.sessions).await?;
-    let parts = match session.as_ref() {
-        LiveSession::Mysql(pool) => mysql_capture(&input, pool, &validated, cancel).await?,
-        LiveSession::Postgres(pool) => pg_capture(&input, pool, &validated, cancel).await?,
-        _ => return Err(AppError::unsupported("Query Lab supports MySQL/MariaDB and PostgreSQL only")),
+    let mut conn = LabConnection::acquire(
+        input.session_id,
+        state,
+        &validated.execution_database,
+        validated.timeout_ms,
+        "dedicated",
+        "Query Lab supports MySQL/MariaDB and PostgreSQL only",
+    )
+    .await?;
+    let backend_id = conn.backend_id();
+    let version = conn.version().to_string();
+    let result = async {
+        let estimated_plan = conn.estimated_plan(&input.sql, cancel).await?;
+        let measured_plan = if input.execution_mode == "measured" {
+            Some(
+                conn.measured_plan(&input.sql, validated.timeout_ms, cancel, false)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let settings = conn.baseline_settings(validated.timeout_ms).await?;
+        Ok::<_, AppError>((estimated_plan, measured_plan, settings))
+    }
+    .await;
+    let (estimated_plan, measured_plan, mut settings) = match result {
+        Ok(parts) => parts,
+        Err(error) => {
+            if is_cancel_or_timeout(&error) {
+                conn.abort_on_cancel_or_timeout(state, input.session_id)
+                    .await;
+                return Err(error);
+            }
+            let _ = conn.restore().await;
+            let _ = conn.close().await;
+            return Err(error);
+        }
     };
+    let cleanup_setting = conn.cleanup_setting();
+    let restored = conn.restore().await;
+    let closed = conn.close().await;
+    if restored.is_err() || closed.is_err() {
+        return Err(AppError::local(
+            "Query Lab connection cleanup was incomplete",
+        ));
+    }
+    settings.push(cleanup_setting);
     Ok(QueryLabBaselineResponse {
         run_key: input.run_key,
         spec_sha256: input.spec_sha256,
@@ -550,64 +328,43 @@ async fn baseline_inner(
         comparison_policy: comparison_policy(&input.index_evidence_mode),
         database: validated.execution_database,
         engine: validated.engine.wire_name().into(),
-        version: parts.version,
-        backend_id: parts.backend_id,
+        version,
+        backend_id,
         timeout_ms: validated.timeout_ms,
-        estimated_plan: parts.estimated_plan,
-        measured_plan: parts.measured_plan,
+        estimated_plan,
+        measured_plan,
         cost_estimates: input.evidence.cost,
-        settings: parts.settings,
+        settings,
         cache_observations: cache_observations(&input.execution_mode),
         cleanup: QueryLabCleanup { timeout_restored: true, connection_closed: true, hypopg_reset: None },
     })
-}
-
-async fn audit_baseline(
-    state: &AppState,
-    input: &QueryLabBaselineInput,
-    started: Instant,
-    result: &Result<QueryLabBaselineResponse, AppError>,
-) {
-    let session_start = state.session_starts.read().await.get(&input.session_id).cloned();
-    let (ok, error, code) = match result {
-        Ok(_) => (true, None, ""),
-        Err(error) => (false, Some(error.message.clone()), error.code.as_str()),
-    };
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("query-lab:{}", input.run_key), stmt_index: Some(1), stmt_total: Some(1),
-        session_id: input.session_id.to_string(), tab_title: "Query Optimization Lab (baseline)".into(),
-        database: input.database.clone(), source: "query_lab".into(),
-        started_at: crate::commands::audit::lifecycle_now(), ended_at: crate::commands::audit::lifecycle_now(),
-        duration_ms: started.elapsed().as_millis() as i64,
-        connection_name: session_start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: session_start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: input.engine.clone(), ok, rows_out: 0, rows_affected: None,
-        error, error_code: code.into(), db_code: String::new(), sqlstate: String::new(),
-        sql: input.sql.clone(),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] query lab baseline insert failed: {error:#}");
-    }
 }
 
 pub async fn execute_baseline(
     input: QueryLabBaselineInput,
     state: &AppState,
 ) -> Result<QueryLabBaselineResponse, AppError> {
-    let started = Instant::now();
-    let key = crate::state::ext_job_key(input.session_id, &input.run_key);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut jobs = state.ext_jobs.write().await;
-        if jobs.contains_key(&key) {
-            return Err(AppError::bad_request("This Query Lab baseline run is already active"));
-        }
-        jobs.insert(key.clone(), cancel_tx);
-    }
-    let result = baseline_inner(input.clone(), state, &mut cancel_rx).await;
-    state.ext_jobs.write().await.remove(&key);
-    audit_baseline(state, &input, started, &result).await;
-    result
+    let audit = LabAuditMeta {
+        run_id: format!("query-lab:{}", input.run_key),
+        session_id: input.session_id,
+        tab_title: "Query Optimization Lab (baseline)",
+        database: input.database.clone(),
+        source: "query_lab",
+        engine: input.engine.clone(),
+        sql: input.sql.clone(),
+        log_label: "baseline",
+    };
+    let session_id = input.session_id;
+    let run_key = input.run_key.clone();
+    run_tracked_lab_job(
+        state,
+        session_id,
+        &run_key,
+        "This Query Lab baseline run is already active",
+        audit,
+        move |mut cancel_rx| async move { baseline_inner(input, state, &mut cancel_rx).await },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -712,7 +469,37 @@ fn candidate_ddl(candidate: &QueryLabHypopgCandidateInput) -> Result<String, App
     let unique = if candidate.unique { "UNIQUE " } else { "" };
     let predicate = match &candidate.where_clause {
         Some(where_clause) if !where_clause.trim().is_empty() => {
-            if where_clause.len() > 10_000 || where_clause.contains([';', '\0']) {
+            if where_clause.len() > 10_000
+                || where_clause.contains([';', '\0'])
+                || where_clause.contains("--")
+                || where_clause.contains("/*")
+                || where_clause.contains("*/")
+            {
+                return Err(AppError::bad_request("Query Lab partial-index predicate is invalid"));
+            }
+            let synthetic = format!("SELECT 1 WHERE {where_clause}");
+            let stmts = crate::sqlguard::split_statements_for(Some(Engine::Postgres), &synthetic);
+            if stmts.len() != 1 || crate::sqlguard::is_write_for(Some(Engine::Postgres), &synthetic) {
+                return Err(AppError::bad_request("Query Lab partial-index predicate is invalid"));
+            }
+            let parsed = sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::PostgreSqlDialect {},
+                &synthetic,
+            );
+            if !matches!(parsed.as_deref(), Ok([sqlparser::ast::Statement::Query(_)])) {
+                return Err(AppError::bad_request("Query Lab partial-index predicate is invalid"));
+            }
+            let blanked_clause = crate::sqlguard::blank_for(Some(Engine::Postgres), where_clause)
+                .to_ascii_lowercase();
+            let has_mutating_keyword = blanked_clause
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|tok| matches!(
+                    tok,
+                    "delete" | "insert" | "update" | "merge" | "drop" | "alter" | "create"
+                        | "truncate" | "grant" | "revoke" | "copy" | "execute" | "call"
+                        | "do" | "set_config"
+                ));
+            if has_mutating_keyword {
                 return Err(AppError::bad_request("Query Lab partial-index predicate is invalid"));
             }
             format!(" WHERE {where_clause}")
@@ -790,34 +577,30 @@ async fn hypopg_inner(
         LiveSession::Postgres(pool) => pool,
         _ => return Err(AppError::unsupported("HypoPG is available on PostgreSQL only")),
     };
-    let mut conn = pool.acquire().await.map_err(|error| AppError::local(format!("Query Lab could not acquire its HypoPG connection: {error}")))?.detach();
-    let backend_id = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
-        .fetch_one(&mut conn).await? as u64;
-    crate::db::postgres::execute(&mut conn, &format!("SET search_path TO \"{}\"", input.database.replace('"', "\"\""))).await?;
-    let previous_timeout = sqlx::query_scalar::<_, String>("SHOW statement_timeout")
-        .fetch_one(&mut conn).await?;
-    crate::db::postgres::execute(&mut conn, &format!("SET statement_timeout = {timeout_ms}")).await?;
+    let mut conn = LabConnection::acquire_postgres(pool, &input.database, timeout_ms, "HypoPG").await?;
+    let backend_id = conn.backend_id();
     let result = async {
+        let pg = conn.pg_conn_mut().expect("HypoPG connection is PostgreSQL");
         let (installed, available) = sqlx::query_as::<_, (Option<String>, Option<String>)>(
             "SELECT (SELECT extversion FROM pg_extension WHERE extname = 'hypopg'), (SELECT default_version FROM pg_available_extensions WHERE name = 'hypopg')",
-        ).fetch_one(&mut conn).await?;
+        ).fetch_one(&mut *pg).await?;
         if installed.is_none() {
             if available.is_none() {
                 return Err(AppError::unsupported("HypoPG is not available on this PostgreSQL server"));
             }
             state.guard_statement(&input.session_id, "CREATE EXTENSION IF NOT EXISTS hypopg").await?;
-            pg_statement(&mut conn, "CREATE EXTENSION IF NOT EXISTS hypopg", cancel).await?;
+            pg_statement(pg, "CREATE EXTENSION IF NOT EXISTS hypopg", cancel).await?;
         }
         fail_step(HypopgFail::InitialReset, injected)?;
-        pg_statement(&mut conn, "SELECT public.hypopg_reset()", cancel).await?;
+        pg_statement(pg, "SELECT public.hypopg_reset()", cancel).await?;
         let started = Instant::now();
-        let baseline_result = pg_statement(&mut conn, &format!("EXPLAIN (FORMAT JSON) {}", input.sql), cancel).await?;
+        let baseline_result = pg_statement(pg, &format!("EXPLAIN (FORMAT JSON) {}", input.sql), cancel).await?;
         let baseline_plan = estimated("estimated", "json", plan_text(&baseline_result)?, started.elapsed().as_millis() as u64);
         fail_step(HypopgFail::Baseline, injected)?;
         fail_step(HypopgFail::Create, injected)?;
         let ddl = candidate_ddl(&input.candidate)?;
         let create_sql = format!("SELECT indexrelid, indexname FROM public.hypopg_create_index({})", pg_literal(&ddl));
-        let created = pg_statement(&mut conn, &create_sql, cancel).await?;
+        let created = pg_statement(pg, &create_sql, cancel).await?;
         let created_index_names = created.rows.iter().filter_map(|row| {
             row.last().and_then(serde_json::Value::as_str).map(ToOwned::to_owned)
         }).collect::<Vec<_>>();
@@ -826,24 +609,33 @@ async fn hypopg_inner(
         }
         fail_step(HypopgFail::Explain, injected)?;
         let started = Instant::now();
-        let candidate_result = pg_statement(&mut conn, &format!("EXPLAIN (FORMAT JSON) {}", input.sql), cancel).await?;
+        let candidate_result = pg_statement(pg, &format!("EXPLAIN (FORMAT JSON) {}", input.sql), cancel).await?;
         let candidate_plan = estimated("hypothetical", "json", plan_text(&candidate_result)?, started.elapsed().as_millis() as u64);
         Ok((baseline_plan, candidate_plan, created_index_names))
     }.await;
-    if let Err(ref error) = result {
-        if is_cancel_or_timeout(error) {
-            cancel_pg_backend_best_effort(pool, backend_id).await;
-            drop(conn);
-            return Err(result.unwrap_err());
+    let (baseline_plan, candidate_plan, created_index_names) = match result {
+        Ok(parts) => parts,
+        Err(error) => {
+            if is_cancel_or_timeout(&error) {
+                cancel_pg_backend_best_effort(pool, backend_id).await;
+                drop(conn);
+                return Err(error);
+            }
+            // Cleanup never passes the potentially-fired `cancel` receiver into
+            // `hypopg_reset()`, and always closes the detached connection.
+            let _ = conn.raw("SELECT public.hypopg_reset()").await;
+            let _ = conn.restore().await;
+            let _ = conn.close().await;
+            return Err(error);
         }
-    }
-    fail_step(HypopgFail::FinalReset, injected)?;
-    let reset = pg_statement(&mut conn, "SELECT public.hypopg_reset()", cancel).await;
-    let restored = sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-        .bind(previous_timeout).execute(&mut conn).await;
-    fail_step(HypopgFail::Restore, injected)?;
+    };
+    let final_reset_fail = fail_step(HypopgFail::FinalReset, injected);
+    let reset = conn.raw("SELECT public.hypopg_reset()").await;
+    let restored = conn.restore().await;
+    let restore_fail = fail_step(HypopgFail::Restore, injected);
     let close = conn.close().await;
-    let (baseline_plan, candidate_plan, created_index_names) = result?;
+    final_reset_fail?;
+    restore_fail?;
     if reset.is_err() || restored.is_err() || close.is_err() {
         return Err(AppError::local("HypoPG lifecycle cleanup was incomplete"));
     }
@@ -887,52 +679,31 @@ async fn hypopg_inner(
     })
 }
 
-async fn audit_hypopg(
-    state: &AppState,
-    input: &QueryLabHypopgInput,
-    started: Instant,
-    result: &Result<QueryLabHypopgResponse, AppError>,
-) {
-    let session_start = state.session_starts.read().await.get(&input.session_id).cloned();
-    let (ok, error, code) = match result {
-        Ok(_) => (true, None, ""),
-        Err(error) => (false, Some(error.message.clone()), error.code.as_str()),
-    };
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("query-lab-hypopg:{}", input.run_key), stmt_index: Some(1), stmt_total: Some(1),
-        session_id: input.session_id.to_string(), tab_title: "Query Optimization Lab (HypoPG)".into(),
-        database: input.database.clone(), source: "query_lab_hypopg".into(),
-        started_at: crate::commands::audit::lifecycle_now(), ended_at: crate::commands::audit::lifecycle_now(),
-        duration_ms: started.elapsed().as_millis() as i64,
-        connection_name: session_start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: session_start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: "postgres".into(), ok, rows_out: 0, rows_affected: None,
-        error, error_code: code.into(), db_code: String::new(), sqlstate: String::new(),
-        sql: input.sql.clone(),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] query lab HypoPG insert failed: {error:#}");
-    }
-}
-
 pub async fn execute_hypopg(
     input: QueryLabHypopgInput,
     state: &AppState,
 ) -> Result<QueryLabHypopgResponse, AppError> {
-    let started = Instant::now();
-    let key = crate::state::ext_job_key(input.session_id, &input.run_key);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut jobs = state.ext_jobs.write().await;
-        if jobs.contains_key(&key) {
-            return Err(AppError::bad_request("This HypoPG run is already active"));
-        }
-        jobs.insert(key.clone(), cancel_tx);
-    }
-    let result = hypopg_inner(input.clone(), state, &mut cancel_rx, None).await;
-    state.ext_jobs.write().await.remove(&key);
-    audit_hypopg(state, &input, started, &result).await;
-    result
+    let audit = LabAuditMeta {
+        run_id: format!("query-lab-hypopg:{}", input.run_key),
+        session_id: input.session_id,
+        tab_title: "Query Optimization Lab (HypoPG)",
+        database: input.database.clone(),
+        source: "query_lab_hypopg",
+        engine: "postgres".into(),
+        sql: input.sql.clone(),
+        log_label: "HypoPG",
+    };
+    let session_id = input.session_id;
+    let run_key = input.run_key.clone();
+    run_tracked_lab_job(
+        state,
+        session_id,
+        &run_key,
+        "This HypoPG run is already active",
+        audit,
+        move |mut cancel_rx| async move { hypopg_inner(input, state, &mut cancel_rx, None).await },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1048,186 +819,6 @@ fn real_index_drop_sql(
     }
 }
 
-enum RealConnection {
-    Mysql {
-        conn: sqlx::MySqlConnection,
-        version: String,
-        previous_timeout: f64,
-        backend_id: u64,
-    },
-    Postgres {
-        conn: sqlx::PgConnection,
-        previous_timeout: String,
-        backend_id: u64,
-    },
-}
-
-impl RealConnection {
-    async fn acquire(
-        input: &QueryLabBaselineInput,
-        state: &AppState,
-        database: &str,
-        timeout_ms: u64,
-    ) -> Result<Self, AppError> {
-        let session = crate::db::connection::get_session_pub(input.session_id, &state.sessions).await?;
-        match session.as_ref() {
-            LiveSession::Mysql(pool) => {
-                let mut conn = pool.acquire().await.map_err(|error| AppError::local(format!("Query Lab could not acquire its candidate connection: {error}")))?.detach();
-                let version = sqlx::query_scalar::<_, String>("SELECT VERSION()").fetch_one(&mut conn).await?;
-                let is_maria = version.to_lowercase().contains("mariadb");
-                let previous_timeout = if is_maria {
-                    sqlx::query_scalar::<_, f64>("SELECT @@max_statement_time").fetch_one(&mut conn).await?
-                } else {
-                    sqlx::query_scalar::<_, f64>("SELECT CAST(@@max_execution_time AS DOUBLE)").fetch_one(&mut conn).await? / 1000.0
-                };
-                let backend_id = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(&mut conn).await?;
-                crate::db::mysql::execute(&mut conn, &format!("USE `{}`", database.replace('`', "``"))).await?;
-                if is_maria {
-                    crate::db::mysql::execute(&mut conn, &format!("SET SESSION max_statement_time={}", timeout_ms as f64 / 1000.0)).await?;
-                } else {
-                    crate::db::mysql::execute(&mut conn, &format!("SET SESSION max_execution_time={timeout_ms}")).await?;
-                }
-                Ok(Self::Mysql { conn, version, previous_timeout, backend_id })
-            },
-            LiveSession::Postgres(pool) => {
-                let mut conn = pool.acquire().await.map_err(|error| AppError::local(format!("Query Lab could not acquire its candidate connection: {error}")))?.detach();
-                let previous_timeout = sqlx::query_scalar::<_, String>("SHOW statement_timeout").fetch_one(&mut conn).await?;
-                let backend_id = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut conn).await? as u64;
-                crate::db::postgres::execute(&mut conn, &format!("SET search_path TO \"{}\"", database.replace('"', "\"\""))).await?;
-                crate::db::postgres::execute(&mut conn, &format!("SET statement_timeout = {timeout_ms}")).await?;
-                Ok(Self::Postgres { conn, previous_timeout, backend_id })
-            },
-            _ => Err(AppError::unsupported("Query Lab real indexes support MySQL/MariaDB and PostgreSQL only")),
-        }
-    }
-
-    fn backend_id(&self) -> u64 {
-        match self {
-            Self::Mysql { backend_id, .. } | Self::Postgres { backend_id, .. } => *backend_id,
-        }
-    }
-
-    async fn statement(
-        &mut self,
-        sql: &str,
-        cancel: &mut tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<QueryResult, AppError> {
-        match self {
-            Self::Mysql { conn, .. } => mysql_statement(conn, sql, cancel).await,
-            Self::Postgres { conn, .. } => pg_statement(conn, sql, cancel).await,
-        }
-    }
-
-    async fn capped(
-        &mut self,
-        sql: &str,
-        max_rows: usize,
-        cancel: &mut tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<QueryResult, AppError> {
-        tokio::select! {
-            result = async {
-                match self {
-                    Self::Mysql { conn, .. } => crate::db::mysql::execute_capped(conn, sql, Some(max_rows)).await,
-                    Self::Postgres { conn, .. } => crate::db::postgres::execute_capped(conn, sql, Some(max_rows)).await,
-                }
-            } => result.map_err(Into::into),
-            _ = cancel => Err(AppError::new(ErrorCode::Cancelled, "Query Lab rewrite was cancelled")),
-        }
-    }
-
-    async fn timed(
-        &mut self,
-        sql: &str,
-        timeout_ms: u64,
-        cancel: &mut tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<u64, AppError> {
-        let started = Instant::now();
-        let execution = async {
-            match self {
-                Self::Mysql { conn, .. } => {
-                    let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(conn);
-                    while stream.try_next().await?.is_some() {}
-                    Ok::<(), sqlx::Error>(())
-                },
-                Self::Postgres { conn, .. } => {
-                    let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(conn);
-                    while stream.try_next().await?.is_some() {}
-                    Ok::<(), sqlx::Error>(())
-                },
-            }
-        };
-        tokio::select! {
-            result = tokio::time::timeout(Duration::from_millis(timeout_ms), execution) => {
-                match result {
-                    Ok(Ok(())) => Ok(started.elapsed().as_millis() as u64),
-                    Ok(Err(error)) => Err(AppError::from(error)),
-                    Err(_) => Err(AppError::new(ErrorCode::Timeout, "Query Lab benchmark run exceeded its timeout")),
-                }
-            },
-            _ = cancel => Err(AppError::new(ErrorCode::Cancelled, "Query Lab benchmark run was cancelled")),
-        }
-    }
-
-    async fn raw(&mut self, sql: &str) -> Result<(), AppError> {
-        match self {
-            Self::Mysql { conn, .. } => crate::db::mysql::execute(conn, sql).await.map(|_| ()).map_err(Into::into),
-            Self::Postgres { conn, .. } => crate::db::postgres::execute(conn, sql).await.map(|_| ()).map_err(Into::into),
-        }
-    }
-
-    async fn measured_plan(
-        &mut self,
-        sql: &str,
-        timeout_ms: u64,
-        cancel: &mut tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<QueryLabPlanEvidence, AppError> {
-        let started = Instant::now();
-        match self {
-            Self::Mysql { conn, version, .. } => {
-                let is_maria = version.to_lowercase().contains("mariadb");
-                let (_, explain) = crate::commands::quality::mysql_analyze_statements(version, sql, timeout_ms);
-                let result = mysql_measured_statement(conn, &explain, timeout_ms, cancel).await?;
-                Ok(estimated_precise("executed_query", if is_maria { "json" } else { "text" }, plan_text(&result)?, started))
-            },
-            Self::Postgres { conn, .. } => {
-                let full = format!("EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS) {sql}");
-                let result = match pg_measured_statement(conn, &full, timeout_ms, cancel).await {
-                    Err(error) if let Some(fallback) = pg_option_fallback_sql(&error.message, sql) => {
-                        pg_measured_statement(conn, &fallback, timeout_ms, cancel).await?
-                    },
-                    other => other?,
-                };
-                Ok(estimated_precise("executed_query", "json", plan_text(&result)?, started))
-            },
-        }
-    }
-
-    async fn restore(&mut self) -> Result<(), AppError> {
-        match self {
-            Self::Mysql { conn, version, previous_timeout, .. } => {
-                let sql = if version.to_lowercase().contains("mariadb") {
-                    format!("SET SESSION max_statement_time={previous_timeout}")
-                } else {
-                    format!("SET SESSION max_execution_time={}", (*previous_timeout * 1000.0) as u64)
-                };
-                crate::db::mysql::execute(conn, &sql).await.map(|_| ()).map_err(Into::into)
-            },
-            Self::Postgres { conn, previous_timeout, .. } => {
-                sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-                    .bind(previous_timeout.as_str()).execute(conn).await?;
-                Ok(())
-            },
-        }
-    }
-
-    async fn close(self) -> Result<(), AppError> {
-        match self {
-            Self::Mysql { conn, .. } => conn.close().await.map_err(Into::into),
-            Self::Postgres { conn, .. } => conn.close().await.map_err(Into::into),
-        }
-    }
-}
-
 struct RealIndexParts {
     baseline_plan: QueryLabPlanEvidence,
     candidate_plan: QueryLabPlanEvidence,
@@ -1279,15 +870,24 @@ async fn real_index_inner(
     let drop_sql = real_index_drop_sql(validated.engine, &input.candidate, &index_name)?;
     state.guard_statement(&input.baseline.session_id, &create_sql).await?;
     state.guard_statement(&input.baseline.session_id, &drop_sql).await?;
-    let mut conn = match RealConnection::acquire(&input.baseline, state, &scratch_database, validated.timeout_ms).await {
+    let mut conn = match LabConnection::acquire(
+        input.baseline.session_id,
+        state,
+        &scratch_database,
+        validated.timeout_ms,
+        "candidate",
+        "Query Lab real indexes support MySQL/MariaDB and PostgreSQL only",
+    )
+    .await
+    {
         Ok(conn) => conn,
         Err(error) => return finish_real_index(Err(error), state, &scratch_run_key).await,
     };
     let backend_id = conn.backend_id();
     let mut create_started = false;
-    let mut result: Result<RealIndexParts, AppError> = async {
+    let result: Result<RealIndexParts, AppError> = async {
         real_fail(RealIndexFail::Baseline, injected)?;
-        let baseline_plan = conn.measured_plan(&input.baseline.sql, validated.timeout_ms, cancel).await?;
+        let baseline_plan = conn.measured_plan(&input.baseline.sql, validated.timeout_ms, cancel, true).await?;
         real_fail(RealIndexFail::Create, injected)?;
         create_started = true;
         let started = Instant::now();
@@ -1295,21 +895,21 @@ async fn real_index_inner(
         let index_build_ms = started.elapsed().as_millis() as u64;
         real_fail(RealIndexFail::AfterCreate, injected)?;
         real_fail(RealIndexFail::Measure, injected)?;
-        let candidate_plan = conn.measured_plan(&input.baseline.sql, validated.timeout_ms, cancel).await?;
+        let candidate_plan = conn.measured_plan(&input.baseline.sql, validated.timeout_ms, cancel, true).await?;
         let index_used = candidate_plan.content.contains(&index_name);
         Ok(RealIndexParts { baseline_plan, candidate_plan, index_build_ms, index_used })
     }.await;
-    if let Err(ref error) = result {
-        if is_cancel_or_timeout(error) {
+    let mut result: Result<RealIndexParts, AppError> = match result {
+        Err(error) if is_cancel_or_timeout(&error) => {
             // Issue server-side query cancel and drop the tainted dedicated
             // connection BEFORE `finish_real_index` drops the scratch schema/db,
             // so `DROP DATABASE` / `DROP SCHEMA CASCADE` never stalls behind an
             // orphaned in-flight `CREATE INDEX` or `EXPLAIN ANALYZE`.
-            cancel_session_backend_best_effort(state, input.baseline.session_id, backend_id).await;
-            drop(conn);
-            return finish_real_index(Err(result.err().unwrap()), state, &scratch_run_key).await;
+            conn.abort_on_cancel_or_timeout(state, input.baseline.session_id).await;
+            return finish_real_index(Err(error), state, &scratch_run_key).await;
         }
-    }
+        other => other,
+    };
     if create_started {
         if let Err(error) = real_fail(RealIndexFail::Drop, injected) {
             if result.is_ok() { result = Err(error); }
@@ -1348,54 +948,32 @@ async fn real_index_inner(
     finish_real_index(response, state, &scratch_run_key).await
 }
 
-async fn audit_real_index(
-    state: &AppState,
-    input: &QueryLabRealIndexInput,
-    started: Instant,
-    result: &Result<QueryLabRealIndexResponse, AppError>,
-) {
-    let baseline = &input.baseline;
-    let session_start = state.session_starts.read().await.get(&baseline.session_id).cloned();
-    let (ok, error, code) = match result {
-        Ok(_) => (true, None, ""),
-        Err(error) => (false, Some(error.message.clone()), error.code.as_str()),
-    };
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("query-lab-real-index:{}", baseline.run_key), stmt_index: Some(1), stmt_total: Some(1),
-        session_id: baseline.session_id.to_string(), tab_title: "Query Optimization Lab (real index)".into(),
-        database: baseline.scratch.as_ref().map(|scratch| scratch.database.clone()).unwrap_or_else(|| baseline.database.clone()),
-        source: "query_lab_real_index".into(),
-        started_at: crate::commands::audit::lifecycle_now(), ended_at: crate::commands::audit::lifecycle_now(),
-        duration_ms: started.elapsed().as_millis() as i64,
-        connection_name: session_start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: session_start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: baseline.engine.clone(), ok, rows_out: 0, rows_affected: None,
-        error, error_code: code.into(), db_code: String::new(), sqlstate: String::new(),
-        sql: baseline.sql.clone(),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] query lab real-index insert failed: {error:#}");
-    }
-}
-
 pub async fn execute_real_index(
     input: QueryLabRealIndexInput,
     state: &AppState,
 ) -> Result<QueryLabRealIndexResponse, AppError> {
-    let started = Instant::now();
-    let key = crate::state::ext_job_key(input.baseline.session_id, &input.baseline.run_key);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut jobs = state.ext_jobs.write().await;
-        if jobs.contains_key(&key) {
-            return Err(AppError::bad_request("This real-index Query Lab run is already active"));
-        }
-        jobs.insert(key.clone(), cancel_tx);
-    }
-    let result = real_index_inner(input.clone(), state, &mut cancel_rx, None).await;
-    state.ext_jobs.write().await.remove(&key);
-    audit_real_index(state, &input, started, &result).await;
-    result
+    let baseline = &input.baseline;
+    let audit = LabAuditMeta {
+        run_id: format!("query-lab-real-index:{}", baseline.run_key),
+        session_id: baseline.session_id,
+        tab_title: "Query Optimization Lab (real index)",
+        database: effective_database(baseline),
+        source: "query_lab_real_index",
+        engine: baseline.engine.clone(),
+        sql: baseline.sql.clone(),
+        log_label: "real-index",
+    };
+    let session_id = baseline.session_id;
+    let run_key = baseline.run_key.clone();
+    run_tracked_lab_job(
+        state,
+        session_id,
+        &run_key,
+        "This real-index Query Lab run is already active",
+        audit,
+        move |mut cancel_rx| async move { real_index_inner(input, state, &mut cancel_rx, None).await },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1406,660 +984,12 @@ pub async fn query_lab_real_index_measure(
     execute_real_index(input, &state).await
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabRewriteCandidateInput {
-    pub id: String,
-    pub name: String,
-    pub sql: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabRewriteInput {
-    pub baseline: QueryLabBaselineInput,
-    pub candidate: QueryLabRewriteCandidateInput,
-    pub row_order_policy: String,
-    pub max_rows: u64,
-    pub max_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabResultColumn {
-    pub name: String,
-    pub type_name: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabResultEvidence {
-    pub columns: Vec<QueryLabResultColumn>,
-    pub rows_observed: u64,
-    pub bytes_observed: u64,
-    pub sha256: Option<String>,
-    pub complete: bool,
-    pub unverified_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabRewriteResponse {
-    pub run_key: String,
-    pub spec_sha256: String,
-    pub candidate_id: String,
-    pub backend_id: u64,
-    pub correctness: String,
-    pub reason: Option<String>,
-    pub row_order_policy: String,
-    pub max_rows: u64,
-    pub max_bytes: u64,
-    pub baseline: QueryLabResultEvidence,
-    pub candidate: QueryLabResultEvidence,
-    pub cleanup: QueryLabCleanup,
-}
-
-fn hash_part(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update((bytes.len() as u64).to_be_bytes());
-    hash.update(bytes);
-}
-
-fn scalar_text(value: &serde_json::Value) -> Result<String, String> {
-    match value {
-        serde_json::Value::String(text) => Ok(text.clone()),
-        serde_json::Value::Number(number) => Ok(number.to_string()),
-        serde_json::Value::Bool(value) => Ok(if *value { "1" } else { "0" }.into()),
-        _ => Err("Query Lab scalar value does not match its declared type".into()),
-    }
-}
-
-fn canonical_json(value: &serde_json::Value, output: &mut Vec<u8>) -> Result<(), String> {
-    match value {
-        serde_json::Value::Null => output.push(b'z'),
-        serde_json::Value::Bool(value) => {
-            output.push(b'b');
-            output.push(u8::from(*value));
-        },
-        serde_json::Value::Number(number) => {
-            let exact = number.as_i64().map(|value| value.to_string())
-                .or_else(|| number.as_u64().map(|value| value.to_string()))
-                .ok_or_else(|| "Query Lab JSON number is not an exact integer; lossy floating-point comparison is refused".to_string())?;
-            output.push(b'n');
-            output.extend_from_slice(&(exact.len() as u64).to_be_bytes());
-            output.extend_from_slice(exact.as_bytes());
-        },
-        serde_json::Value::String(text) => {
-            output.push(b's');
-            output.extend_from_slice(&(text.len() as u64).to_be_bytes());
-            output.extend_from_slice(text.as_bytes());
-        },
-        serde_json::Value::Array(values) => {
-            output.push(b'a');
-            output.extend_from_slice(&(values.len() as u64).to_be_bytes());
-            for value in values {
-                let mut encoded = Vec::new();
-                canonical_json(value, &mut encoded)?;
-                output.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
-                output.extend_from_slice(&encoded);
-            }
-        },
-        serde_json::Value::Object(values) => {
-            output.push(b'o');
-            output.extend_from_slice(&(values.len() as u64).to_be_bytes());
-            let mut entries = values.iter().collect::<Vec<_>>();
-            entries.sort_by(|left, right| left.0.cmp(right.0));
-            for (key, value) in entries {
-                output.extend_from_slice(&(key.len() as u64).to_be_bytes());
-                output.extend_from_slice(key.as_bytes());
-                let mut encoded = Vec::new();
-                canonical_json(value, &mut encoded)?;
-                output.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
-                output.extend_from_slice(&encoded);
-            }
-        },
-    }
-    Ok(())
-}
-
-fn canonical_cell(
-    engine: Engine,
-    type_name: &str,
-    value: &serde_json::Value,
-) -> Result<Vec<u8>, String> {
-    if value.is_null() {
-        return Ok(vec![b'z']);
-    }
-    let upper = type_name.to_ascii_uppercase();
-    let integer = match engine {
-        Engine::Mysql => matches!(upper.as_str(), "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "YEAR" | "BIT"),
-        Engine::Postgres => matches!(upper.as_str(), "INT2" | "INT4" | "INT8" | "OID"),
-        _ => false,
-    };
-    let decimal = matches!(upper.as_str(), "DECIMAL" | "NUMERIC" | "DEC" | "FIXED" | "MONEY");
-    let boolean = matches!(upper.as_str(), "BOOL" | "BOOLEAN");
-    let textual = match engine {
-        Engine::Mysql => matches!(upper.as_str(), "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET"),
-        Engine::Postgres => matches!(upper.as_str(), "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID"),
-        _ => false,
-    };
-    let temporal = matches!(upper.as_str(), "DATE" | "DATETIME" | "TIMESTAMP" | "TIMESTAMPTZ" | "TIME");
-    let binary = match engine {
-        Engine::Mysql => upper.contains("BINARY") || upper.contains("BLOB"),
-        Engine::Postgres => upper == "BYTEA",
-        _ => false,
-    };
-    let (tag, payload) = if integer {
-        let text = scalar_text(value)?;
-        let parsed = text.parse::<i128>().map_err(|_| "Query Lab integer is not an exact i128".to_string())?;
-        (b'i', parsed.to_string().into_bytes())
-    } else if decimal {
-        let text = scalar_text(value)?;
-        let parsed = <rust_decimal::Decimal as std::str::FromStr>::from_str(&text)
-            .map_err(|_| "Query Lab decimal is not exact or finite".to_string())?;
-        (b'd', parsed.normalize().to_string().into_bytes())
-    } else if boolean {
-        let value = match value {
-            serde_json::Value::Bool(value) => *value,
-            serde_json::Value::String(text) if text == "1" || text.eq_ignore_ascii_case("true") => true,
-            serde_json::Value::String(text) if text == "0" || text.eq_ignore_ascii_case("false") => false,
-            serde_json::Value::Number(number) if number.as_u64() == Some(1) => true,
-            serde_json::Value::Number(number) if number.as_u64() == Some(0) => false,
-            _ => return Err("Query Lab boolean does not match its declared type".into()),
-        };
-        (b'b', vec![u8::from(value)])
-    } else if textual || temporal {
-        (b's', scalar_text(value)?.into_bytes())
-    } else if binary {
-        if engine != Engine::Postgres {
-            return Err(format!("Query Lab refuses {type_name} equality because the MySQL decoder does not preserve raw-byte versus UTF-8 ambiguity"));
-        }
-        let encoded = value.as_str().ok_or_else(|| "Query Lab BYTEA is not hexadecimal text".to_string())?;
-        (b'b', hex::decode(encoded).map_err(|_| "Query Lab BYTEA is not valid hexadecimal".to_string())?)
-    } else if matches!(upper.as_str(), "FLOAT" | "DOUBLE" | "REAL" | "FLOAT4" | "FLOAT8") {
-        return Err(format!("Query Lab refuses lossy floating-point equality for {type_name}"));
-    } else if matches!(upper.as_str(), "JSON" | "JSONB") {
-        let mut encoded = Vec::new();
-        canonical_json(value, &mut encoded)?;
-        (b'j', encoded)
-    } else {
-        return Err(format!("Query Lab has no exact canonical decoder for {type_name}"));
-    };
-    let mut output = vec![tag];
-    output.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    output.extend_from_slice(&payload);
-    Ok(output)
-}
-
-fn result_columns(result: &QueryResult) -> Vec<QueryLabResultColumn> {
-    result.columns.iter().map(|column| QueryLabResultColumn {
-        name: column.name.clone(),
-        type_name: column.type_name.clone(),
-    }).collect()
-}
-
-fn rewrite_result_evidence(
-    engine: Engine,
-    result: &QueryResult,
-    row_order_policy: &str,
-    max_bytes: u64,
-) -> QueryLabResultEvidence {
-    let columns = result_columns(result);
-    let rows_observed = result.rows.len() as u64;
-    let bytes_observed = result.rows.iter().map(|row| crate::db::types::row_bytes(row) as u64).sum::<u64>();
-    let unverified = |reason: String| QueryLabResultEvidence {
-        columns: columns.clone(), rows_observed, bytes_observed,
-        sha256: None, complete: false, unverified_reason: Some(reason),
-    };
-    if result.truncated || result.rows.len() > 100_000 {
-        return unverified("Query Lab result exceeded the declared row/driver budget; no correctness verdict is available".into());
-    }
-    if bytes_observed > max_bytes {
-        return unverified(format!("Query Lab result exceeded the declared {max_bytes}-byte budget; no correctness verdict is available"));
-    }
-    let mut encoded_rows = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        if row.len() != result.columns.len() {
-            return unverified("Query Lab row/column metadata mismatch prevents exact hashing".into());
-        }
-        let mut encoded = Vec::new();
-        for (column, value) in result.columns.iter().zip(row) {
-            match canonical_cell(engine, &column.type_name, value) {
-                Ok(cell) => {
-                    encoded.extend_from_slice(&(cell.len() as u64).to_be_bytes());
-                    encoded.extend_from_slice(&cell);
-                },
-                Err(reason) => return unverified(reason),
-            }
-        }
-        encoded_rows.push(encoded);
-    }
-    if row_order_policy == "multiset" {
-        encoded_rows.sort();
-    }
-    let mut hash = Sha256::new();
-    hash_part(&mut hash, b"TxUI Query Lab result v1");
-    hash_part(&mut hash, row_order_policy.as_bytes());
-    for column in &columns {
-        hash_part(&mut hash, column.name.as_bytes());
-        hash_part(&mut hash, column.type_name.as_bytes());
-    }
-    hash.update((encoded_rows.len() as u64).to_be_bytes());
-    for row in encoded_rows {
-        hash_part(&mut hash, &row);
-    }
-    QueryLabResultEvidence {
-        columns,
-        rows_observed,
-        bytes_observed,
-        sha256: Some(format!("{:x}", hash.finalize())),
-        complete: true,
-        unverified_reason: None,
-    }
-}
-
-fn rewrite_correctness(
-    baseline: &QueryLabResultEvidence,
-    candidate: &QueryLabResultEvidence,
-) -> (String, Option<String>) {
-    if baseline.columns != candidate.columns {
-        return ("different".into(), Some("Ordered column names/types differ; result equality is invalid".into()));
-    }
-    if !baseline.complete || !candidate.complete {
-        let reasons = [baseline.unverified_reason.clone(), candidate.unverified_reason.clone()]
-            .into_iter().flatten().collect::<Vec<_>>().join(" | ");
-        return ("unverified".into(), Some(reasons));
-    }
-    if baseline.sha256 != candidate.sha256 {
-        return ("different".into(), Some("Complete canonical result hashes differ; a faster rewrite would be invalid_results, never a winner".into()));
-    }
-    ("equal".into(), None)
-}
-
-fn select_or_with(sql: &str) -> bool {
-    let keyword = sql.trim_start().chars().take_while(|character| character.is_ascii_alphabetic())
-        .collect::<String>().to_ascii_lowercase();
-    matches!(keyword.as_str(), "select" | "with")
-}
-
-fn validate_rewrite_candidate(
-    engine: Engine,
-    candidate: &QueryLabRewriteCandidateInput,
-) -> Result<(), AppError> {
-    if candidate.id.is_empty() || candidate.id.len() > 80 || candidate.name.is_empty() || candidate.name.len() > 160 {
-        return Err(AppError::bad_request("Query Lab rewrite candidate id/name is invalid"));
-    }
-    if candidate.sql.len() > MAX_QUERY_LAB_SQL_BYTES {
-        return Err(AppError::bad_request("Query Lab rewrite SQL exceeds the 2 MiB limit"));
-    }
-    let statements = crate::sqlguard::split_statements_for(Some(engine), &candidate.sql);
-    if statements.len() != 1 || !select_or_with(&candidate.sql) || !crate::sqlguard::is_read_family(&candidate.sql)
-        || crate::sqlguard::is_write_for(Some(engine), &candidate.sql)
-    {
-        return Err(AppError::guard("Query Lab rewrite accepts exactly one read-only statement"));
-    }
-    Ok(())
-}
-
-async fn rewrite_inner(
-    input: QueryLabRewriteInput,
-    state: &AppState,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<QueryLabRewriteResponse, AppError> {
-    let validated = validate_input(&input.baseline, state).await?;
-    if input.baseline.execution_mode != "measured" || input.baseline.index_evidence_mode != "none"
-        || !input.baseline.has_rewrite_candidate || !input.baseline.evidence.result_equality
-        || !select_or_with(&input.baseline.sql)
-    {
-        return Err(AppError::guard("Query Lab rewrite requires measured mode, result-equality evidence and no index candidate"));
-    }
-    if !matches!(input.row_order_policy.as_str(), "ordered" | "multiset") {
-        return Err(AppError::bad_request("Query Lab row order policy must be ordered or multiset"));
-    }
-    if !(1..=100_000).contains(&input.max_rows) || !(1024..=64 * 1024 * 1024).contains(&input.max_bytes) {
-        return Err(AppError::bad_request("Query Lab rewrite budgets exceed their declared bounds"));
-    }
-    validate_rewrite_candidate(validated.engine, &input.candidate)?;
-    state.guard_statement(&input.baseline.session_id, &input.candidate.sql).await?;
-    let database = validated.execution_database.clone();
-    let mut conn = RealConnection::acquire(&input.baseline, state, &database, validated.timeout_ms).await?;
-    let backend_id = conn.backend_id();
-    let mut result = async {
-        let baseline = conn.capped(&input.baseline.sql, input.max_rows as usize, cancel).await?;
-        let baseline = rewrite_result_evidence(validated.engine, &baseline, &input.row_order_policy, input.max_bytes);
-        let candidate = conn.capped(&input.candidate.sql, input.max_rows as usize, cancel).await?;
-        let candidate = rewrite_result_evidence(validated.engine, &candidate, &input.row_order_policy, input.max_bytes);
-        let (correctness, reason) = rewrite_correctness(&baseline, &candidate);
-        Ok((correctness, reason, baseline, candidate))
-    }.await;
-    if let Err(ref error) = result {
-        if is_cancel_or_timeout(error) {
-            cancel_session_backend_best_effort(state, input.baseline.session_id, backend_id).await;
-            drop(conn);
-            return Err(result.unwrap_err());
-        }
-    }
-    if let Err(error) = conn.restore().await {
-        if result.is_ok() { result = Err(error); }
-    }
-    if let Err(error) = conn.close().await {
-        if result.is_ok() { result = Err(error); }
-    }
-    result.map(|(correctness, reason, baseline, candidate)| QueryLabRewriteResponse {
-        run_key: input.baseline.run_key.clone(),
-        spec_sha256: input.baseline.spec_sha256.clone(),
-        candidate_id: input.candidate.id.clone(),
-        backend_id,
-        correctness,
-        reason,
-        row_order_policy: input.row_order_policy,
-        max_rows: input.max_rows,
-        max_bytes: input.max_bytes,
-        baseline,
-        candidate,
-        cleanup: QueryLabCleanup { timeout_restored: true, connection_closed: true, hypopg_reset: None },
-    })
-}
-
-async fn audit_rewrite(
-    state: &AppState,
-    input: &QueryLabRewriteInput,
-    started: Instant,
-    result: &Result<QueryLabRewriteResponse, AppError>,
-) {
-    let baseline = &input.baseline;
-    let session_start = state.session_starts.read().await.get(&baseline.session_id).cloned();
-    let (ok, error, code) = match result {
-        Ok(_) => (true, None, ""),
-        Err(error) => (false, Some(error.message.clone()), error.code.as_str()),
-    };
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("query-lab-rewrite:{}", baseline.run_key), stmt_index: Some(1), stmt_total: Some(1),
-        session_id: baseline.session_id.to_string(), tab_title: "Query Optimization Lab (rewrite)".into(),
-        database: baseline.scratch.as_ref().map(|scratch| scratch.database.clone()).unwrap_or_else(|| baseline.database.clone()),
-        source: "query_lab_rewrite".into(),
-        started_at: crate::commands::audit::lifecycle_now(), ended_at: crate::commands::audit::lifecycle_now(),
-        duration_ms: started.elapsed().as_millis() as i64,
-        connection_name: session_start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: session_start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: baseline.engine.clone(), ok, rows_out: 0, rows_affected: None,
-        error, error_code: code.into(), db_code: String::new(), sqlstate: String::new(),
-        sql: format!("{}\n-- Query Lab rewrite candidate: {}\n{}", baseline.sql, input.candidate.id, input.candidate.sql),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] query lab rewrite insert failed: {error:#}");
-    }
-}
-
-pub async fn execute_rewrite(
-    input: QueryLabRewriteInput,
-    state: &AppState,
-) -> Result<QueryLabRewriteResponse, AppError> {
-    let started = Instant::now();
-    let key = crate::state::ext_job_key(input.baseline.session_id, &input.baseline.run_key);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut jobs = state.ext_jobs.write().await;
-        if jobs.contains_key(&key) {
-            return Err(AppError::bad_request("This Query Lab rewrite run is already active"));
-        }
-        jobs.insert(key.clone(), cancel_tx);
-    }
-    let result = rewrite_inner(input.clone(), state, &mut cancel_rx).await;
-    state.ext_jobs.write().await.remove(&key);
-    audit_rewrite(state, &input, started, &result).await;
-    result
-}
-
 #[tauri::command]
 pub async fn query_lab_rewrite_measure(
     input: QueryLabRewriteInput,
     state: tauri::State<'_, AppState>,
 ) -> Result<QueryLabRewriteResponse, AppError> {
     execute_rewrite(input, &state).await
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabBenchmarkInput {
-    pub rewrite: QueryLabRewriteInput,
-    pub warmup_runs: u64,
-    pub repetitions: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabBenchmarkPair {
-    pub repetition: u64,
-    pub order: String,
-    pub baseline_ms: u64,
-    pub candidate_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabTimingSummary {
-    pub count: u64,
-    pub min_ms: u64,
-    pub median_ms: f64,
-    pub p95_ms: u64,
-    pub max_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub struct QueryLabBenchmarkResponse {
-    pub run_key: String,
-    pub spec_sha256: String,
-    pub candidate_id: String,
-    pub backend_id: u64,
-    pub warmup_runs: u64,
-    pub repetitions: u64,
-    pub pairs: Vec<QueryLabBenchmarkPair>,
-    pub baseline_ms: Vec<u64>,
-    pub candidate_ms: Vec<u64>,
-    pub baseline: QueryLabTimingSummary,
-    pub candidate: QueryLabTimingSummary,
-    pub baseline_sha256: Option<String>,
-    pub candidate_sha256: Option<String>,
-    pub cleanup: QueryLabCleanup,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BenchmarkSide {
-    Baseline,
-    Candidate,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BenchmarkStep {
-    measured: bool,
-    repetition: u64,
-    side: BenchmarkSide,
-}
-
-fn benchmark_steps(warmup_runs: u64, repetitions: u64) -> Result<Vec<BenchmarkStep>, AppError> {
-    if warmup_runs > 10 || repetitions == 0 || repetitions > 30 {
-        return Err(AppError::bad_request("Query Lab benchmark requires 0–10 warmups and 1–30 repetitions"));
-    }
-    let mut steps = Vec::with_capacity((warmup_runs as usize + repetitions as usize) * 2);
-    for (measured, count) in [(false, warmup_runs), (true, repetitions)] {
-        for repetition in 1..=count {
-            let baseline_first = repetition % 2 == 1;
-            steps.push(BenchmarkStep { measured, repetition, side: if baseline_first { BenchmarkSide::Baseline } else { BenchmarkSide::Candidate } });
-            steps.push(BenchmarkStep { measured, repetition, side: if baseline_first { BenchmarkSide::Candidate } else { BenchmarkSide::Baseline } });
-        }
-    }
-    Ok(steps)
-}
-
-fn timing_summary(values: &[u64]) -> Result<QueryLabTimingSummary, AppError> {
-    if values.is_empty() {
-        return Err(AppError::local("Query Lab benchmark has no measured timings"));
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let middle = sorted.len() / 2;
-    let median_ms = if sorted.len() % 2 == 1 {
-        sorted[middle] as f64
-    } else {
-        (sorted[middle - 1] + sorted[middle]) as f64 / 2.0
-    };
-    Ok(QueryLabTimingSummary {
-        count: sorted.len() as u64,
-        min_ms: sorted[0],
-        median_ms,
-        p95_ms: sorted[(sorted.len() * 95).div_ceil(100).saturating_sub(1)],
-        max_ms: sorted[sorted.len() - 1],
-    })
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct BenchmarkControl {
-    cancel_after: Option<u64>,
-}
-
-async fn benchmark_inner(
-    input: QueryLabBenchmarkInput,
-    state: &AppState,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-    control: BenchmarkControl,
-) -> Result<QueryLabBenchmarkResponse, AppError> {
-    let steps = benchmark_steps(input.warmup_runs, input.repetitions)?;
-    let correctness = rewrite_inner(input.rewrite.clone(), state, cancel).await?;
-    if correctness.correctness != "equal" {
-        return Err(AppError::guard("Query Lab benchmark requires equal rewrite results; invalid_results cannot be timed as a winner"));
-    }
-    let validated = validate_input(&input.rewrite.baseline, state).await?;
-    let database = validated.execution_database.clone();
-    let mut conn = RealConnection::acquire(&input.rewrite.baseline, state, &database, validated.timeout_ms).await?;
-    let backend_id = conn.backend_id();
-    let mut result = async {
-        let mut pairs = Vec::with_capacity(input.repetitions as usize);
-        let mut baseline_ms = Vec::with_capacity(input.repetitions as usize);
-        let mut candidate_ms = Vec::with_capacity(input.repetitions as usize);
-        let mut current_pair: Option<QueryLabBenchmarkPair> = None;
-        let mut completed = 0_u64;
-        for step in steps {
-            if cancel.try_recv().is_ok() {
-                return Err(AppError::new(ErrorCode::Cancelled, "Query Lab benchmark was cancelled between runs"));
-            }
-            let sql = match step.side {
-                BenchmarkSide::Baseline => &input.rewrite.baseline.sql,
-                BenchmarkSide::Candidate => &input.rewrite.candidate.sql,
-            };
-            let elapsed = conn.timed(sql, validated.timeout_ms, cancel).await?;
-            completed += 1;
-            if step.measured {
-                if current_pair.as_ref().is_none_or(|pair| pair.repetition != step.repetition) {
-                    if let Some(pair) = current_pair.take() { pairs.push(pair); }
-                    current_pair = Some(QueryLabBenchmarkPair {
-                        repetition: step.repetition,
-                        order: if step.side == BenchmarkSide::Baseline { "baseline_first".into() } else { "candidate_first".into() },
-                        baseline_ms: 0,
-                        candidate_ms: 0,
-                    });
-                }
-                let pair = current_pair.as_mut().expect("pair was just initialized");
-                match step.side {
-                    BenchmarkSide::Baseline => {
-                        pair.baseline_ms = elapsed;
-                        baseline_ms.push(elapsed);
-                    },
-                    BenchmarkSide::Candidate => {
-                        pair.candidate_ms = elapsed;
-                        candidate_ms.push(elapsed);
-                    },
-                }
-            }
-            if control.cancel_after == Some(completed) {
-                return Err(AppError::new(ErrorCode::Cancelled, "Query Lab benchmark was cancelled between runs"));
-            }
-        }
-        if let Some(pair) = current_pair { pairs.push(pair); }
-        let baseline = timing_summary(&baseline_ms)?;
-        let candidate = timing_summary(&candidate_ms)?;
-        Ok((pairs, baseline_ms, candidate_ms, baseline, candidate))
-    }.await;
-    if let Err(ref error) = result {
-        if is_cancel_or_timeout(error) {
-            cancel_session_backend_best_effort(state, input.rewrite.baseline.session_id, backend_id).await;
-            drop(conn);
-            return Err(result.unwrap_err());
-        }
-    }
-    if let Err(error) = conn.restore().await {
-        if result.is_ok() { result = Err(error); }
-    }
-    if let Err(error) = conn.close().await {
-        if result.is_ok() { result = Err(error); }
-    }
-    result.map(|(pairs, baseline_ms, candidate_ms, baseline, candidate)| QueryLabBenchmarkResponse {
-        run_key: input.rewrite.baseline.run_key.clone(),
-        spec_sha256: input.rewrite.baseline.spec_sha256.clone(),
-        candidate_id: input.rewrite.candidate.id.clone(),
-        backend_id,
-        warmup_runs: input.warmup_runs,
-        repetitions: input.repetitions,
-        pairs,
-        baseline_ms,
-        candidate_ms,
-        baseline,
-        candidate,
-        baseline_sha256: correctness.baseline.sha256,
-        candidate_sha256: correctness.candidate.sha256,
-        cleanup: QueryLabCleanup { timeout_restored: true, connection_closed: true, hypopg_reset: None },
-    })
-}
-
-async fn audit_benchmark(
-    state: &AppState,
-    input: &QueryLabBenchmarkInput,
-    started: Instant,
-    result: &Result<QueryLabBenchmarkResponse, AppError>,
-) {
-    let rewrite = &input.rewrite;
-    let baseline = &rewrite.baseline;
-    let session_start = state.session_starts.read().await.get(&baseline.session_id).cloned();
-    let (ok, error, code) = match result {
-        Ok(_) => (true, None, ""),
-        Err(error) => (false, Some(error.message.clone()), error.code.as_str()),
-    };
-    let entry = crate::commands::audit::AuditInsert {
-        run_id: format!("query-lab-benchmark:{}", baseline.run_key), stmt_index: Some(1), stmt_total: Some(1),
-        session_id: baseline.session_id.to_string(), tab_title: "Query Optimization Lab (benchmark)".into(),
-        database: baseline.scratch.as_ref().map(|scratch| scratch.database.clone()).unwrap_or_else(|| baseline.database.clone()),
-        source: "query_lab_benchmark".into(),
-        started_at: crate::commands::audit::lifecycle_now(), ended_at: crate::commands::audit::lifecycle_now(),
-        duration_ms: started.elapsed().as_millis() as i64,
-        connection_name: session_start.as_ref().map(|value| value.connection_name.clone()).unwrap_or_default(),
-        db_user: session_start.as_ref().map(|value| value.db_user.clone()).unwrap_or_default(),
-        engine: baseline.engine.clone(), ok, rows_out: 0, rows_affected: None,
-        error, error_code: code.into(), db_code: String::new(), sqlstate: String::new(),
-        sql: format!("{}\n-- Query Lab benchmark candidate: {}\n{}", baseline.sql, rewrite.candidate.id, rewrite.candidate.sql),
-    };
-    if let Err(error) = crate::commands::audit::insert(&state.history, &entry).await {
-        eprintln!("[audit] query lab benchmark insert failed: {error:#}");
-    }
-}
-
-pub async fn execute_benchmark(
-    input: QueryLabBenchmarkInput,
-    state: &AppState,
-) -> Result<QueryLabBenchmarkResponse, AppError> {
-    let started = Instant::now();
-    let key = crate::state::ext_job_key(input.rewrite.baseline.session_id, &input.rewrite.baseline.run_key);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut jobs = state.ext_jobs.write().await;
-        if jobs.contains_key(&key) {
-            return Err(AppError::bad_request("This Query Lab benchmark is already active"));
-        }
-        jobs.insert(key.clone(), cancel_tx);
-    }
-    let result = benchmark_inner(input.clone(), state, &mut cancel_rx, BenchmarkControl::default()).await;
-    state.ext_jobs.write().await.remove(&key);
-    audit_benchmark(state, &input, started, &result).await;
-    result
 }
 
 #[tauri::command]
@@ -2073,6 +1003,15 @@ pub async fn query_lab_benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::conn::pg_option_fallback_sql;
+    use super::rewrite::{
+        benchmark_inner, benchmark_steps, rewrite_correctness, rewrite_inner,
+        rewrite_result_evidence, timing_summary, validate_rewrite_candidate, BenchmarkControl,
+        BenchmarkSide,
+    };
+    use crate::apperror::ErrorCode;
+    use crate::db::types::QueryResult;
+    use sha2::Digest;
     use std::time::Duration;
 
     fn input(session_id: Uuid, connection_id: Uuid, engine: Engine, mode: &str) -> QueryLabBaselineInput {
@@ -2406,10 +1345,28 @@ mod tests {
     #[test]
     fn postgres_option_fallback_removes_wal_and_settings() {
         let fallback = pg_option_fallback_sql("EXPLAIN option \"WAL\" is not recognized", "SELECT 1").unwrap();
-        assert_eq!(fallback, "EXPLAIN (ANALYZE, BUFFERS) SELECT 1");
+        assert_eq!(fallback, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1");
         assert!(!fallback.contains("WAL"));
         assert!(!fallback.contains("SETTINGS"));
         assert!(pg_option_fallback_sql("syntax error", "SELECT 1").is_none());
+    }
+
+    #[test]
+    fn partial_index_where_clause_rejects_comments_and_writes() {
+        let make = |clause: &str| QueryLabHypopgCandidateInput {
+            id: "idx".into(),
+            name: "idx".into(),
+            table: "orders".into(),
+            columns: vec!["customer_id".into()],
+            unique: false,
+            where_clause: Some(clause.into()),
+        };
+        assert!(candidate_ddl(&make("customer_id > 0 AND status = 'active'")).is_ok());
+        assert!(candidate_ddl(&make("customer_id > 0 -- comment")).is_err());
+        assert!(candidate_ddl(&make("customer_id > 0 /* comment */")).is_err());
+        assert!(candidate_ddl(&make("customer_id > 0 */")).is_err());
+        assert!(candidate_ddl(&make("customer_id > 0; DROP TABLE orders")).is_err());
+        assert!(candidate_ddl(&make("EXISTS (DELETE FROM orders RETURNING 1)")).is_err());
     }
 
     #[test]

@@ -172,26 +172,27 @@ pub fn open(
     );
     // Server-side execution ceiling, seconds. Computed before the client is
     // built: it is also the basis of the overall request timeout below.
-    // `statement_timeout_secs` is the field that means this. It used to
-    // read `pool_acquire_timeout_secs` — a pool-checkout knob — so raising
-    // the time TxUI would wait for a free connection silently raised the
-    // ceiling on every query. The old field is still honoured as a
-    // fallback so existing saved connections keep their behaviour.
-    let max_execution_secs = config.statement_timeout_secs
-        .or(config.pool_acquire_timeout_secs)
-        .unwrap_or(60)
-        .max(1);
+    // `statement_timeout_secs = Some(0)` means explicitly unbounded (ClickHouse
+    // treats `max_execution_time = 0` as unlimited); `None` falls back to
+    // `pool_acquire_timeout_secs` (legacy) or 60 s.
+    let max_execution_secs = match config.statement_timeout_secs {
+        Some(0) => 0,
+        Some(n) => n,
+        None => config.pool_acquire_timeout_secs.unwrap_or(60).max(1),
+    };
     let session_settings = ch_session_settings(config)?;
     let mut builder = reqwest::Client::builder()
         .connect_timeout(timeout)
+        .user_agent("TxUI");
+    if max_execution_secs > 0 {
         // Overall ceiling on the WHOLE request (connect → body fully read):
         // connect_timeout alone left a socket that stalls mid-response open
         // forever. Sized from the server-side ceiling — the server answers
         // max_execution_time itself — plus the connect timeout and a minute
         // of slack for the transfer. Cancel is unaffected: a KILL QUERY or a
         // dropped request resolves the future long before this fires.
-        .timeout(request_timeout(timeout, max_execution_secs))
-        .user_agent("TxUI");
+        builder = builder.timeout(request_timeout(timeout, max_execution_secs));
+    }
     // A private CA, when the connection names one. Without this the only way
     // to reach an internally-signed ingress was to weaken the mode until
     // certificates stopped being checked at all — the CA field was accepted by
@@ -1089,7 +1090,7 @@ pub async fn execute_capped_with_id(
     let body = session
         .post_full(sql, "JSONCompact", &[], Some(query_id), max_rows.map(|n| n as u64 + 1))
         .await?;
-    let mut r = decode_json_compact(body, start)?;
+    let mut r = decode_json_compact_async(body, start).await?;
     if let Some(cap) = max_rows {
         if r.rows.len() > cap {
             r.rows.truncate(cap);
@@ -1131,7 +1132,21 @@ pub async fn execute_with_params(
 ) -> Result<QueryResult> {
     let start = Instant::now();
     let body = session.post_with_params(sql, "JSONCompact", params).await?;
-    decode_json_compact(body, start)
+    decode_json_compact_async(body, start).await
+}
+
+const DECODE_OFFLOAD_BYTES: usize = 256 * 1024;
+
+/// Offload large JSONCompact payloads onto the blocking pool so multi-megabyte
+/// JSON parses never stall Tokio worker threads.
+async fn decode_json_compact_async(body: String, start: Instant) -> Result<QueryResult> {
+    if body.len() > DECODE_OFFLOAD_BYTES {
+        tokio::task::spawn_blocking(move || decode_json_compact(body, start))
+            .await
+            .map_err(|e| anyhow::anyhow!("ClickHouse decode task failed: {e}"))?
+    } else {
+        decode_json_compact(body, start)
+    }
 }
 
 /// Turn a `JSONCompact` body into a result set.
@@ -1961,6 +1976,19 @@ mod tests {
         let settings = s.settings();
         assert!(settings.iter().any(|(k, _)| *k == "max_execution_time"),
                 "an unbounded query on ClickHouse cannot be cheaply cancelled over HTTP");
+    }
+
+    #[test]
+    fn statement_timeout_zero_is_explicitly_unbounded() {
+        let mut c = cfg();
+        c.statement_timeout_secs = Some(0);
+        let s = open(&c, None, None).unwrap();
+        assert_eq!(s.max_execution_secs, 0, "Some(0) must not be clamped to 1s");
+        let settings = s.settings();
+        assert!(
+            settings.iter().any(|(k, v)| *k == "max_execution_time" && v == "0"),
+            "max_execution_time=0 must be sent for explicit unbounded timeout: {settings:?}",
+        );
     }
 
     #[test]

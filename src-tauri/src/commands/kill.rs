@@ -194,23 +194,74 @@ fn remember_source(session_id: Uuid, choice: Option<(usize, bool)>) {
 const MY_ROW_WAITS_SQL: &str = "SELECT waiting_pid, blocking_pid FROM sys.innodb_lock_waits";
 const MY_MDL_WAITS_SQL: &str = "SELECT waiting_pid, blocking_pid FROM sys.schema_table_lock_waits";
 
-const PG_PROCS_SQL: &str = "\
-SELECT a.pid, \
-       COALESCE(a.usename,'') AS u, \
-       COALESCE(host(a.client_addr) || ':' || a.client_port::text, 'local') AS h, \
-       COALESCE(a.datname,'') AS db, \
-       COALESCE(a.state,'') AS cmd, \
-       COALESCE(EXTRACT(EPOCH FROM (now() - a.query_start))::bigint, 0) AS t, \
-       COALESCE(a.wait_event_type || ':' || a.wait_event, '') AS st, \
-       LEFT(COALESCE(a.query,''), 512) AS info, \
-       COALESCE(EXTRACT(EPOCH FROM (now() - a.xact_start))::bigint, -1) AS trx_age, \
-       0 AS rows_locked, \
-       COALESCE(a.backend_type,'') AS trx_state, \
-       COALESCE(array_to_string(pg_blocking_pids(a.pid), ','), '') AS blockers, \
-       (a.pid = pg_backend_pid()) AS is_self \
-FROM pg_stat_activity a ORDER BY t DESC LIMIT 500";
-// ^ same server-side cap as the MySQL path (PROCS_LIMIT): applied AFTER the
-// ordering, so what arrives is the top of the list, not an arbitrary slice.
+/// PostgreSQL processlist with the same `include_idle` and server-side cap
+/// semantics as MySQL: plain `idle` connections are dropped by default while
+/// active queries, `idle in transaction` sessions, and any session holding an
+/// open transaction (`xact_start IS NOT NULL`) are always kept.
+fn pg_procs_sql_filtered(f: ProcFilter) -> String {
+    let filter = if f.include_idle {
+        ""
+    } else {
+        " WHERE (COALESCE(a.state, '') <> 'idle' OR a.xact_start IS NOT NULL)"
+    };
+    let limit = if f.limit == 0 { String::new() } else { format!(" LIMIT {}", f.limit) };
+    format!(
+        "SELECT a.pid, \
+                COALESCE(a.usename,'') AS u, \
+                COALESCE(host(a.client_addr) || ':' || a.client_port::text, 'local') AS h, \
+                COALESCE(a.datname,'') AS db, \
+                COALESCE(a.state,'') AS cmd, \
+                COALESCE(EXTRACT(EPOCH FROM (now() - a.query_start))::bigint, 0) AS t, \
+                COALESCE(a.wait_event_type || ':' || a.wait_event, '') AS st, \
+                LEFT(COALESCE(a.query,''), {info}) AS info, \
+                COALESCE(EXTRACT(EPOCH FROM (now() - a.xact_start))::bigint, -1) AS trx_age, \
+                0 AS rows_locked, \
+                COALESCE(a.backend_type,'') AS trx_state, \
+                COALESCE(array_to_string(pg_blocking_pids(a.pid), ','), '') AS blockers, \
+                (a.pid = pg_backend_pid()) AS is_self \
+         FROM pg_stat_activity a{filter} ORDER BY t DESC{limit}",
+        info = INFO_CHARS,
+        filter = filter,
+        limit = limit,
+    )
+}
+
+/// SQL Server processlist for `kill_candidates`, honoring `include_idle` and
+/// excluding the polling session itself (`s.session_id <> @@SPID`).
+///
+/// Matches MySQL's `include_idle` semantics: when `include_idle` is false,
+/// plain sleeping sessions with no active request and no open transaction are
+/// filtered out, while active requests, non-sleeping sessions, and sleeping
+/// sessions holding an open transaction (`s.open_transaction_count > 0`) stay.
+fn mssql_procs_sql_filtered(f: ProcFilter) -> String {
+    let top = if f.limit == 0 { String::new() } else { format!(" TOP ({})", f.limit) };
+    let idle_filter = if f.include_idle {
+        ""
+    } else {
+        " AND (r.session_id IS NOT NULL OR COALESCE(s.status, '') <> 'sleeping' OR s.open_transaction_count > 0)"
+    };
+    format!(
+        "SELECT{top} s.session_id, \
+                s.login_name, \
+                s.host_name, \
+                s.program_name, \
+                DB_NAME(s.database_id) AS db, \
+                s.status, \
+                COALESCE(r.command, '') AS command, \
+                COALESCE(r.wait_type, '') AS wait_type, \
+                COALESCE(r.wait_time, 0) AS wait_time, \
+                COALESCE(r.blocking_session_id, 0) AS blocking_session_id, \
+                COALESCE(DATEDIFF(SECOND, r.start_time, GETDATE()), 0) AS elapsed, \
+                LEFT(COALESCE(st.text, ''), 1024) AS query \
+         FROM sys.dm_exec_sessions s \
+         LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id \
+         OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) st \
+         WHERE s.is_user_process = 1 AND s.session_id <> @@SPID{idle_filter} \
+         ORDER BY elapsed DESC",
+        top = top,
+        idle_filter = idle_filter,
+    )
+}
 
 /// ClickHouse kill candidates: `system.processes` lists only RUNNING queries
 /// (there are no idle connections over the stateless HTTP interface), so no
@@ -387,7 +438,7 @@ pub async fn kill_candidates(
         }
 
         LiveSession::Postgres(pool) => {
-            let r = postgres::execute(pool, PG_PROCS_SQL).await?;
+            let r = postgres::execute(pool, &pg_procs_sql_filtered(filter)).await?;
             let mut pairs: Vec<(u64, u64)> = Vec::new();
             let mut out: Vec<ProcInfo> = r.rows.iter().map(|row| {
                 let id = v_u64(&cell(row, 0));
@@ -517,17 +568,18 @@ pub async fn kill_candidates(
             out.sort_by_key(|p| std::cmp::Reverse(p.time));
             Ok(out)
         }
-        // SQL Server: the shared DMV query (ops::MSSQL_PROCESSES_SQL), shaped
-        // by position — the column list is ours, fixed, so it cannot drift.
-        // The blocking graph comes free: every waiting request names its
-        // blocker in blocking_session_id.
+        // SQL Server: DMV query with `include_idle` filtering and self
+        // exclusion, keeping the exact 12-column projection `kill_candidates`
+        // maps by position. The blocking graph comes free: every waiting
+        // request names its blocker in blocking_session_id.
         LiveSession::SqlServer(s) => {
-            let self_id: u64 = crate::db::sqlserver::execute(s, "SELECT @@SPID")
-                .await.ok()
-                .and_then(|r| r.rows.first().and_then(|row| row.first()).map(v_u64))
-                .unwrap_or(0);
-            let r = crate::db::sqlserver::execute(s, crate::commands::ops::MSSQL_PROCESSES_SQL)
-                .await?;
+            // Run on a dedicated auxiliary connection so polling Processes
+            // never freezes behind a long query holding the main session mutex.
+            let sql = mssql_procs_sql_filtered(filter);
+            let (self_id, r) = crate::db::sqlserver::execute_aux_with_spid(
+                s,
+                &sql,
+            ).await?;
             let mut pairs: Vec<(u64, u64)> = Vec::new();
             let mut out: Vec<ProcInfo> = r.rows.iter().map(|row| {
                 let id = v_u64(&cell(row, 0));
@@ -981,5 +1033,47 @@ mod procs_sql_tests {
         // information_schema.PROCESSLIST walks the thread list holding the
         // global mutex; on a 15 000-thread server that stalls new connections.
         assert_eq!(MY_PROCS_SOURCES[0], "performance_schema.processlist");
+    }
+
+    #[test]
+    fn pg_idle_threads_are_dropped_by_default_while_keeping_open_transactions() {
+        let sql = pg_procs_sql_filtered(ProcFilter::default());
+        assert!(sql.contains("COALESCE(a.state, '') <> 'idle'"), "{sql}");
+        assert!(sql.contains("a.xact_start IS NOT NULL"), "{sql}");
+        let where_pos = sql.find(" WHERE ").expect("WHERE clause");
+        let order_pos = sql.find("ORDER BY").expect("ORDER BY clause");
+        let limit_pos = sql.find("LIMIT ").expect("LIMIT clause");
+        assert!(where_pos < order_pos && order_pos < limit_pos, "{sql}");
+        assert!(sql.ends_with(&format!("LIMIT {}", PROCS_LIMIT)), "{sql}");
+    }
+
+    #[test]
+    fn pg_include_idle_removes_the_idle_predicate() {
+        let sql = pg_procs_sql_filtered(ProcFilter { include_idle: true, ..Default::default() });
+        assert!(!sql.contains("<> 'idle'"), "{sql}");
+        assert!(!sql.contains(" WHERE "), "{sql}");
+        assert!(sql.ends_with(&format!("ORDER BY t DESC LIMIT {}", PROCS_LIMIT)), "{sql}");
+    }
+
+    #[test]
+    fn mssql_idle_sessions_are_dropped_by_default_and_self_is_excluded() {
+        let sql = mssql_procs_sql_filtered(ProcFilter::default());
+        assert!(sql.contains("s.is_user_process = 1"), "{sql}");
+        assert!(sql.contains("s.session_id <> @@SPID"), "{sql}");
+        assert!(sql.contains("r.session_id IS NOT NULL"), "{sql}");
+        assert!(sql.contains("COALESCE(s.status, '') <> 'sleeping'"), "{sql}");
+        assert!(sql.contains("s.open_transaction_count > 0"), "{sql}");
+        assert!(sql.contains(&format!("SELECT TOP ({})", PROCS_LIMIT)), "{sql}");
+        assert!(sql.find(" WHERE ").unwrap() < sql.find("ORDER BY").unwrap(), "{sql}");
+    }
+
+    #[test]
+    fn mssql_include_idle_keeps_sleeping_sessions_while_still_excluding_self() {
+        let sql = mssql_procs_sql_filtered(ProcFilter { include_idle: true, ..Default::default() });
+        assert!(sql.contains("s.is_user_process = 1"), "{sql}");
+        assert!(sql.contains("s.session_id <> @@SPID"), "{sql}");
+        assert!(!sql.contains("<> 'sleeping'"), "{sql}");
+        assert!(!sql.contains("r.session_id IS NOT NULL"), "{sql}");
+        assert!(sql.contains("ORDER BY elapsed DESC"), "{sql}");
     }
 }

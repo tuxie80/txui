@@ -95,7 +95,16 @@ struct ExecuteForeignKeyPart {
 pub struct ExecuteInput {
     run_key: String,
     expected_catalog_sha256: String,
+    /// Frontend dry-run `RefreshRowSetPlan` hash (computed by TS over the
+    /// catalog-ordered table set including excluded tables). Validated as a
+    /// 64-char hex digest; see `expected_execution_row_set_sha256` below for
+    /// strict in-snapshot row-set hash pinning.
     expected_row_set_sha256: String,
+    /// Optional strict pin against the in-snapshot `execution_row_set_sha256`
+    /// computed inside `plan_snapshot`. When `Some(...)` is provided, any
+    /// mismatch aborts before target writes begin.
+    #[serde(default)]
+    expected_execution_row_set_sha256: Option<String>,
     max_chunk_bytes: usize,
     planning_key_batch: usize,
     max_planning_keys: usize,
@@ -193,6 +202,41 @@ pub enum RefreshExecutionEvent {
     },
 }
 
+#[derive(Clone, Debug)]
+struct RefreshKillCtx {
+    kills: crate::state::KillMap,
+    src_key: String,
+    src_backend_id: u64,
+    tgt_key: String,
+    tgt_backend_id: u64,
+}
+
+impl Drop for RefreshKillCtx {
+    fn drop(&mut self) {
+        if let Ok(mut kills) = self.kills.try_write() {
+            kills.remove(&self.src_key);
+            kills.remove(&self.tgt_key);
+        }
+    }
+}
+
+fn refresh_src_kill_key(source_session_id: Uuid, run_key: &str) -> String {
+    format!("refresh-src-{source_session_id}-{run_key}")
+}
+
+fn refresh_tgt_kill_key(target_session_id: Uuid, run_key: &str) -> String {
+    format!("refresh-tgt-{target_session_id}-{run_key}")
+}
+
+fn parse_refresh_kill_session(key: &str, run_key: &str) -> Option<Uuid> {
+    let suffix = format!("-{run_key}");
+    let rest = key
+        .strip_prefix("refresh-src-")
+        .or_else(|| key.strip_prefix("refresh-tgt-"))?;
+    let sid_str = rest.strip_suffix(&suffix)?;
+    Uuid::parse_str(sid_str).ok()
+}
+
 #[derive(Debug)]
 struct RunState {
     run_key: String,
@@ -218,6 +262,7 @@ struct RunState {
     execution_row_set_sha256: Option<String>,
     verification: verify::RefreshVerificationReport,
     uncertain: bool,
+    kill_ctx: Option<RefreshKillCtx>,
 }
 
 impl RunState {
@@ -246,6 +291,76 @@ impl RunState {
             execution_row_set_sha256: None,
             verification: verify::RefreshVerificationReport::default(),
             uncertain: false,
+            kill_ctx: None,
+        }
+    }
+
+    async fn register_kills(
+        &mut self,
+        kills: crate::state::KillMap,
+        source_session_id: Uuid,
+        source_backend_id: u64,
+        target_session_id: Uuid,
+        target_backend_id: u64,
+    ) {
+        self.unregister_kills().await;
+        let src_key = refresh_src_kill_key(source_session_id, &self.run_key);
+        let tgt_key = refresh_tgt_kill_key(target_session_id, &self.run_key);
+        {
+            let mut map = kills.write().await;
+            map.insert(
+                src_key.clone(),
+                crate::state::KillHandle {
+                    backend_id: source_backend_id,
+                    fingerprint: "SELECT".into(),
+                },
+            );
+            map.insert(
+                tgt_key.clone(),
+                crate::state::KillHandle {
+                    backend_id: target_backend_id,
+                    fingerprint: "INSERT".into(),
+                },
+            );
+        }
+        self.kill_ctx = Some(RefreshKillCtx {
+            kills,
+            src_key,
+            src_backend_id: source_backend_id,
+            tgt_key,
+            tgt_backend_id: target_backend_id,
+        });
+    }
+
+    async fn set_source_fingerprint(&self, sql: &str) {
+        if let Some(ctx) = &self.kill_ctx {
+            ctx.kills.write().await.insert(
+                ctx.src_key.clone(),
+                crate::state::KillHandle {
+                    backend_id: ctx.src_backend_id,
+                    fingerprint: crate::db::connection::statement_fingerprint(sql),
+                },
+            );
+        }
+    }
+
+    pub(super) async fn set_target_fingerprint(&self, sql: &str) {
+        if let Some(ctx) = &self.kill_ctx {
+            ctx.kills.write().await.insert(
+                ctx.tgt_key.clone(),
+                crate::state::KillHandle {
+                    backend_id: ctx.tgt_backend_id,
+                    fingerprint: crate::db::connection::statement_fingerprint(sql),
+                },
+            );
+        }
+    }
+
+    async fn unregister_kills(&mut self) {
+        if let Some(ctx) = self.kill_ctx.take() {
+            let mut map = ctx.kills.write().await;
+            map.remove(&ctx.src_key);
+            map.remove(&ctx.tgt_key);
         }
     }
 
@@ -787,6 +902,40 @@ fn validate_hash(hash: &str, label: &str) -> Result<(), AppError> {
     }
 }
 
+fn validate_root_sql(key: &str, root: &str) -> Result<(), AppError> {
+    let invalid = || {
+        AppError::bad_request(format!(
+            "{key} root selection is not a bounded read-only SELECT"
+        ))
+    };
+    if root.len() > 100_000
+        || !root
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("select ")
+        || crate::sqlguard::is_write_for(Some(crate::db::types::Engine::Mysql), root)
+    {
+        return Err(invalid());
+    }
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let parsed = sqlparser::parser::Parser::parse_sql(&dialect, root);
+    if !matches!(parsed.as_deref(), Ok([sqlparser::ast::Statement::Query(_)])) {
+        return Err(invalid());
+    }
+    // Also verify `root` stays a single derived-table query when embedded in
+    // `FROM ({root}) AS __txui_refresh_selection`, so trailing `--`/`#` comments
+    // or trailing `;` cannot break out of or comment out the closing paren.
+    let wrapped = format!("SELECT 1 FROM ({root}) AS `__txui_refresh_selection`");
+    let parsed_wrapped = sqlparser::parser::Parser::parse_sql(&dialect, &wrapped);
+    if !matches!(
+        parsed_wrapped.as_deref(),
+        Ok([sqlparser::ast::Statement::Query(_)])
+    ) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn validate_input(input: &ExecuteInput) -> Result<BTreeMap<String, usize>, AppError> {
     Uuid::parse_str(&input.run_key)
         .map_err(|_| AppError::bad_request("Refresh run key must be a UUID"))?;
@@ -795,6 +944,9 @@ fn validate_input(input: &ExecuteInput) -> Result<BTreeMap<String, usize>, AppEr
         &input.expected_row_set_sha256,
         "Refresh previous row-set hash",
     )?;
+    if let Some(expected_exec) = &input.expected_execution_row_set_sha256 {
+        validate_hash(expected_exec, "Refresh expected execution row-set hash")?;
+    }
     if input.tables.is_empty()
         || input.tables.len() > 1000
         || input.max_chunk_bytes < 1024
@@ -850,17 +1002,7 @@ fn validate_input(input: &ExecuteInput) -> Result<BTreeMap<String, usize>, AppEr
             )));
         }
         if let Some(root) = &table.root_sql {
-            if root.len() > 100_000
-                || !root
-                    .trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("select ")
-                || crate::sqlguard::is_write_for(Some(crate::db::types::Engine::Mysql), root)
-            {
-                return Err(AppError::bad_request(format!(
-                    "{key} root selection is not a bounded read-only SELECT"
-                )));
-            }
+            validate_root_sql(&key, root)?;
         } else if table.action != "dependency" {
             return Err(AppError::bad_request(format!(
                 "{key} has no root selection"
@@ -1189,6 +1331,7 @@ async fn plan_snapshot(
                 "SELECT {selected_columns} FROM ({root_sql}) AS `__txui_refresh_selection`{boundary} ORDER BY {order} LIMIT {}",
                 input.planning_key_batch,
             );
+            run.set_source_fingerprint(&sql).await;
             let grid = source_grid(source, &sql, input.planning_key_batch, cancel_rx).await?;
             run.key_rows_read += grid.rows.len() as u64;
             run.source_bytes_read = run.source_bytes_read.saturating_add(grid.bytes as u64);
@@ -1276,6 +1419,26 @@ async fn plan_snapshot(
         "{:x}",
         Sha256::digest(hash_input.to_string().as_bytes())
     ));
+    verify_execution_row_set_hash(
+        input.expected_execution_row_set_sha256.as_deref(),
+        run.execution_row_set_sha256.as_deref(),
+    )?;
+    Ok(())
+}
+
+fn verify_execution_row_set_hash(
+    expected: Option<&str>,
+    actual: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if actual != Some(expected) {
+        return Err(AppError::guard(format!(
+            "Refresh snapshot row-set hash mismatch: expected {expected}, computed {}; source rows changed before target writes",
+            actual.unwrap_or("none"),
+        )));
+    }
     Ok(())
 }
 
@@ -1390,12 +1553,14 @@ async fn process_closure(
             for batch in requests.chunks(input.planning_key_batch) {
                 check_cancel(cancel_rx)?;
                 let predicate = tuple_in(&parent_columns, batch)?;
+                let closure_sql = format!(
+                    "SELECT {selected_columns} FROM {} WHERE {predicate}",
+                    relation(&parent.source_schema, &parent.table),
+                );
+                run.set_source_fingerprint(&closure_sql).await;
                 let grid = source_grid(
                     source,
-                    &format!(
-                        "SELECT {selected_columns} FROM {} WHERE {predicate}",
-                        relation(&parent.source_schema, &parent.table),
-                    ),
+                    &closure_sql,
                     input.planning_key_batch,
                     cancel_rx,
                 )
@@ -1431,6 +1596,7 @@ async fn process_closure(
                         .collect::<Vec<_>>()
                         .join(", ");
                     let sql = format!("SELECT {selected} FROM ({root_sql}) AS `__txui_refresh_membership` WHERE {predicate}");
+                    run.set_source_fingerprint(&sql).await;
                     let members =
                         source_grid(source, &sql, input.planning_key_batch, cancel_rx).await?;
                     run.key_rows_read += members.rows.len() as u64;
@@ -1478,9 +1644,35 @@ async fn process_closure(
     Ok(())
 }
 
+fn next_chunk_end(
+    rows: &[super::RefreshMaskRowInput],
+    offset: usize,
+    batch_rows: usize,
+    max_chunk_bytes: usize,
+) -> usize {
+    // Include `rows[offset]`'s own estimated byte size from the start so two
+    // near-cap rows are never packed together past `max_chunk_bytes`.
+    let mut estimated = serde_json::to_vec(&rows[offset].values)
+        .map(|value| value.len())
+        .unwrap_or(max_chunk_bytes);
+    let mut end = offset + 1;
+    while end < rows.len() && end - offset < batch_rows {
+        let next = serde_json::to_vec(&rows[end].values)
+            .map(|value| value.len())
+            .unwrap_or(max_chunk_bytes);
+        if estimated.saturating_add(next) > max_chunk_bytes {
+            break;
+        }
+        estimated = estimated.saturating_add(next);
+        end += 1;
+    }
+    end
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn copy_tables(
     input: &ExecuteInput,
+    prepared_mask: &std::sync::Arc<super::PreparedRefreshMask>,
     source: &mut sqlx::MySqlConnection,
     target: &mut sqlx::MySqlConnection,
     states: &BTreeMap<String, TableState>,
@@ -1532,6 +1724,7 @@ async fn copy_tables(
                 "SELECT {selected} FROM {} WHERE {predicate} ORDER BY {order}",
                 relation(&table.source_schema, &table.table)
             );
+            run.set_source_fingerprint(&sql).await;
             let grid = match source_grid(source, &sql, key_chunk.len(), cancel_rx).await {
                 Ok(grid) => grid,
                 Err(error) => {
@@ -1567,31 +1760,28 @@ async fn copy_tables(
             let mut offset = 0usize;
             while offset < rows.len() {
                 check_cancel(cancel_rx)?;
-                let mut end = offset + 1;
-                let mut estimated = 0usize;
-                while end < rows.len() {
-                    let next = serde_json::to_vec(&rows[end].values)
-                        .map(|value| value.len())
-                        .unwrap_or(input.max_chunk_bytes);
-                    if end - offset >= table.batch_rows
-                        || estimated.saturating_add(next) > input.max_chunk_bytes
-                    {
-                        break;
-                    }
-                    estimated += next;
-                    end += 1;
-                }
+                let end = next_chunk_end(&rows, offset, table.batch_rows, input.max_chunk_bytes);
                 if end == offset {
                     return Err(failed(
                         "Refresh encountered a row larger than the target chunk byte cap",
                     ));
                 }
                 let batch = &rows[offset..end];
-                let mut mask_input = input.mask.clone();
-                mask_input.rows = batch.to_vec();
-                mask_input.committed_scope.committed_rows = run.committed_rows;
-                mask_input.committed_scope.in_flight_rows = batch.len() as u64;
-                let masked = super::refresh_mask_apply_tracked(mask_input, collision_keys).await?;
+                let prepared = std::sync::Arc::clone(prepared_mask);
+                let batch_owned = batch.to_vec();
+                let committed_scope = super::RefreshCommittedScopeInput {
+                    committed_rows: run.committed_rows,
+                    in_flight_rows: batch.len() as u64,
+                };
+                let mut keys_owned = std::mem::take(collision_keys);
+                let (mask_result, keys_back) = tokio::task::spawn_blocking(move || {
+                    let result = prepared.apply_batch(&batch_owned, &committed_scope, &mut keys_owned);
+                    (result, keys_owned)
+                })
+                .await
+                .map_err(|e| failed(format!("Refresh chunk masking worker failed: {e}")))?;
+                *collision_keys = keys_back;
+                let masked = mask_result?;
                 if masked.rows.len() != batch.len() {
                     return Err(failed(
                         "Refresh mask output count changed; the chunk was not sent to the target",
@@ -1637,6 +1827,7 @@ async fn copy_tables(
                     "inserting",
                     batch.len() as u64,
                 );
+                run.set_target_fingerprint(&insert_sql).await;
                 let inserted = tokio::select! {
                     result = execute_raw(target, &insert_sql, true) => result,
                     _ = cancel_rx.wait() => {
@@ -1672,6 +1863,7 @@ async fn copy_tables(
                     "inserted_uncommitted",
                     batch.len() as u64,
                 );
+                run.set_target_fingerprint("COMMIT").await;
                 let committed = tokio::select! {
                     result = execute_raw(target, "COMMIT", true) => result,
                     _ = cancel_rx.wait() => {
@@ -1781,11 +1973,20 @@ async fn execute_inner(
         }
         run.source_backend_id = Some(source_backend_id);
         run.target_backend_id = Some(target_backend_id);
+        run.register_kills(
+            state.kills.clone(),
+            input.preflight.source_session_id,
+            source_backend_id,
+            input.preflight.target_session_id,
+            target_backend_id,
+        )
+        .await;
         let _ = on_event.send(RefreshExecutionEvent::Started {
             run_key: input.run_key.clone(),
             source_backend_id,
             target_backend_id,
         });
+        let prepared_mask = std::sync::Arc::new(super::PreparedRefreshMask::prepare(&input.mask)?);
         execute_raw(
             &mut source,
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
@@ -1814,6 +2015,7 @@ async fn execute_inner(
         let mut collision_keys = HashSet::new();
         copy_tables(
             &input,
+            &prepared_mask,
             &mut source,
             &mut target,
             &states,
@@ -1830,6 +2032,7 @@ async fn execute_inner(
         Ok(run.counts(input.tables.len()))
     }
     .await;
+    run.unregister_kills().await;
     let _ = execute_raw(&mut source, "ROLLBACK", false).await;
     if !run.uncertain {
         let _ = execute_raw(&mut target, "ROLLBACK", true).await;
@@ -1915,6 +2118,23 @@ async fn unregister_refresh_jobs(state: &crate::state::AppState, keys: &[String;
 }
 
 async fn cancel_registered_refresh(state: &crate::state::AppState, run_key: &str) {
+    let matching_kills: Vec<(Uuid, String)> = {
+        let kills = state.kills.read().await;
+        kills
+            .keys()
+            .filter_map(|k| parse_refresh_kill_session(k, run_key).map(|sid| (sid, k.clone())))
+            .collect()
+    };
+    for (session_id, kill_key) in matching_kills {
+        crate::commands::query::stop_in_flight(
+            session_id,
+            &kill_key,
+            &state.sessions,
+            &state.kills,
+            &state.ch_kills,
+        )
+        .await;
+    }
     for _ in 0..2 {
         if let Some(tx) = crate::state::take_ext_job(&state.ext_jobs, run_key).await {
             let _ = tx.send(());
@@ -2120,6 +2340,70 @@ mod tests {
             unregister_refresh_jobs(&state, &jobs.keys).await;
             assert!(state.ext_jobs.read().await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_kills_register_cancel_and_cleanup_both_backends() {
+        let history = crate::history::open_in_memory().await.unwrap();
+        let state = crate::state::AppState::new(
+            history,
+            std::env::temp_dir(),
+            std::collections::HashMap::new(),
+        );
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let run_key = Uuid::new_v4().to_string();
+        let mut run = RunState::new(run_key.clone());
+        run.register_kills(state.kills.clone(), source, 101, target, 202).await;
+        assert_eq!(state.kills.read().await.len(), 2);
+        assert!(state.kills.read().await.contains_key(&refresh_src_kill_key(source, &run_key)));
+        assert!(state.kills.read().await.contains_key(&refresh_tgt_kill_key(target, &run_key)));
+
+        cancel_registered_refresh(&state, &run_key).await;
+        assert!(state.kills.read().await.is_empty(), "cancel must drain and fire both kill handles");
+
+        // Also verify normal completion cleanup and Drop cleanup.
+        run.register_kills(state.kills.clone(), source, 101, target, 202).await;
+        assert_eq!(state.kills.read().await.len(), 2);
+        run.unregister_kills().await;
+        assert!(state.kills.read().await.is_empty());
+
+        {
+            let mut dropped_run = RunState::new(Uuid::new_v4().to_string());
+            dropped_run.register_kills(state.kills.clone(), source, 303, target, 404).await;
+            assert_eq!(state.kills.read().await.len(), 2);
+        }
+        assert!(state.kills.read().await.is_empty(), "Drop must remove kill handles");
+    }
+
+    #[test]
+    fn next_chunk_end_counts_first_row_toward_byte_cap() {
+        let make_row = |n: usize| {
+            let mut values = Map::new();
+            values.insert("payload".into(), Value::String("x".repeat(n)));
+            super::super::RefreshMaskRowInput {
+                table: "source.t".into(),
+                values,
+            }
+        };
+        let rows = vec![make_row(600), make_row(600), make_row(100)];
+        // Two 600-byte rows exceed a 1024-byte cap -> must stop after row 0.
+        assert_eq!(next_chunk_end(&rows, 0, 10, 1024), 1);
+        // Row 1 (600) + row 2 (100) fit under 1024 -> takes both.
+        assert_eq!(next_chunk_end(&rows, 1, 10, 1024), 3);
+        // Batch row limit still applies even when bytes fit.
+        assert_eq!(next_chunk_end(&rows, 1, 1, 10_000), 2);
+    }
+
+    #[test]
+    fn execution_row_set_hash_pin_accepts_match_and_refuses_mismatch() {
+        let digest = "a".repeat(64);
+        let other = "b".repeat(64);
+        assert!(verify_execution_row_set_hash(None, Some(&digest)).is_ok());
+        assert!(verify_execution_row_set_hash(Some(&digest), Some(&digest)).is_ok());
+        let err = verify_execution_row_set_hash(Some(&digest), Some(&other)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::GuardRefused);
+        assert!(err.message.contains("mismatch"), "{err}");
     }
 
     fn recorder() -> (
@@ -2660,6 +2944,45 @@ mod tests {
             let error = validate_input(&input).unwrap_err();
             assert!(error.message.contains("self/cyclic"), "{error}");
             assert!(error.message.contains("before writing"), "{error}");
+        }
+    }
+
+    #[test]
+    fn root_sql_validation_accepts_bounded_select_queries() {
+        for sql in [
+            "SELECT `id` FROM `source`.`chain_000`",
+            "SELECT `id` FROM `source`.`chain_000` WHERE `id` >= 10 ORDER BY `id` DESC LIMIT 50",
+            "SELECT `id` FROM `source`.`chain_000` WHERE `created_at` BETWEEN CONVERT_TZ('2026-10-01 00:00:00', '+00:00', '+00:00') AND CONVERT_TZ('2026-11-01 00:00:00', '+00:00', '+00:00') AND `created_at` IS NOT NULL",
+            "SELECT `id` FROM `source`.`chain_000` ORDER BY MD5(CONCAT('seed', ':', '1', ':', `id`)), `id` LIMIT 25",
+        ] {
+            let mut input = graph_input("source", "target", GraphShape::Deep(1));
+            input.tables[0].root_sql = Some(sql.into());
+            assert!(validate_input(&input).is_ok(), "expected valid root_sql to pass: {sql}");
+        }
+    }
+
+    #[test]
+    fn root_sql_validation_rejects_breakout_stacked_and_dml() {
+        for bad in [
+            "SELECT 1) UNION SELECT 2 --",
+            "SELECT `id` FROM `source`.`chain_000` -- trailing comment",
+            "SELECT `id` FROM `source`.`chain_000` # trailing hash comment",
+            "SELECT `id` FROM `source`.`chain_000`;",
+            "SELECT 1; SELECT 2",
+            "SELECT 1; DROP TABLE users",
+            "DELETE FROM `source`.`chain_000`",
+            "INSERT INTO `source`.`chain_000` VALUES (1)",
+            "UPDATE `source`.`chain_000` SET `id` = 2",
+        ] {
+            let mut input = graph_input("source", "target", GraphShape::Deep(1));
+            input.tables[0].root_sql = Some(bad.into());
+            let err = validate_input(&input)
+                .expect_err(&format!("expected invalid root_sql to fail: {bad}"));
+            assert_eq!(err.code, ErrorCode::BadRequest, "bad={bad}");
+            assert!(
+                err.message.contains("bounded read-only SELECT"),
+                "unexpected message for {bad}: {err}"
+            );
         }
     }
 

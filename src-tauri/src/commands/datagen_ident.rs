@@ -30,7 +30,7 @@ fn int(rng: &mut dyn FnMut() -> f64, min: i64, max: i64) -> i64 {
 }
 
 fn digits(rng: &mut dyn FnMut() -> f64, n: usize) -> String {
-    (0..n).map(|_| std::char::from_digit(int(rng, 0, 9) as u32, 10).unwrap()).collect()
+    (0..n).map(|_| std::char::from_digit(int(rng, 0, 9) as u32, 10).unwrap_or('0')).collect()
 }
 
 fn pick_char(rng: &mut dyn FnMut() -> f64, chars: &[u8]) -> char {
@@ -42,7 +42,7 @@ fn pick_str<'a>(rng: &mut dyn FnMut() -> f64, arr: &'a [&'a str]) -> &'a str {
 }
 
 fn hex_digit(rng: &mut dyn FnMut() -> f64) -> char {
-    std::char::from_digit((rng() * 16.0) as u32, 16).unwrap()
+    std::char::from_digit((rng() * 16.0) as u32, 16).unwrap_or('0')
 }
 
 /// Luhn check digit over ASCII-digit bytes (same rule as `luhnCheckDigit`).
@@ -76,7 +76,7 @@ pub(crate) fn uuid_v7(rng: &mut dyn FnMut() -> f64, base_epoch_ms: u64, row_idx:
     let ts = (base_epoch_ms + row_idx) % (1u64 << 48);
     let ts_hex = format!("{ts:012x}");
     let rand_a: String = (0..3).map(|_| hex_digit(rng)).collect();
-    let variant = std::char::from_digit(8 + (rng() * 4.0) as u32, 16).unwrap();
+    let variant = std::char::from_digit(8 + (rng() * 4.0) as u32, 16).unwrap_or('8');
     let rest1: String = (0..3).map(|_| hex_digit(rng)).collect();
     let rest2: String = (0..12).map(|_| hex_digit(rng)).collect();
     format!("{}-{}-7{rand_a}-{variant}{rest1}-{rest2}", &ts_hex[..8], &ts_hex[8..])
@@ -97,7 +97,7 @@ pub(crate) fn ulid(rng: &mut dyn FnMut() -> f64, base_epoch_ms: u64, row_idx: u6
         ts /= 32;
     }
     let rand: String = (0..16).map(|_| pick_char(rng, ULID_ALPHABET)).collect();
-    format!("{}{rand}", std::str::from_utf8(&time).unwrap())
+    format!("{}{rand}", String::from_utf8_lossy(&time))
 }
 
 // ── nanoID — URL-safe, no structure ──────────────────────────────────────────
@@ -150,7 +150,7 @@ pub(crate) fn vin_check_digit(vin17: &str) -> char {
     let sum: u32 = vin17.bytes().zip(VIN_WEIGHTS).map(|(c, w)| vin_value(c) * w).sum();
     match sum % 11 {
         10 => 'X',
-        r => std::char::from_digit(r, 10).unwrap(),
+        r => std::char::from_digit(r, 10).unwrap_or('0'),
     }
 }
 
@@ -166,7 +166,9 @@ pub(crate) fn vin(rng: &mut dyn FnMut() -> f64, valid: bool) -> String {
     } else if c == 'X' {
         '0'
     } else {
-        std::char::from_digit(corrupt10(c.to_digit(10).unwrap()), 10).unwrap()
+        c.to_digit(10)
+            .and_then(|d| std::char::from_digit(corrupt10(d), 10))
+            .unwrap_or('0')
     };
     format!("{wmi}{vds}{check}{vis}")
 }
@@ -570,7 +572,13 @@ pub(crate) fn es_dni(rng: &mut dyn FnMut() -> f64, valid: bool) -> String {
     let digits7 = int(rng, 0, 9_999_999);
     let last = int(rng, 0, 9);
     let number = if is_nie {
-        (b"XYZ".iter().position(|&c| c == prefix as u8).unwrap() as i64) * 10_000_000 + digits7
+        let nie_prefix: i64 = match prefix {
+            'X' => 0,
+            'Y' => 1,
+            'Z' => 2,
+            _ => 0,
+        };
+        nie_prefix * 10_000_000 + digits7
     } else {
         digits7 * 10 + last
     };

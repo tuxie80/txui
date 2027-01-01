@@ -689,6 +689,8 @@ fn eval(ast: &Node, get: &dyn Fn(&str) -> Option<FV>) -> FV {
 
 // ── Row integration ───────────────────────────────────────────────────────────
 
+const FORMULA_CACHE_MAX_ENTRIES: usize = 1024;
+
 // The AST is row-independent, so parses are memoized per expression string —
 // the same content-keyed thread-local pattern as CHOICE_CACHE in datagen.rs.
 thread_local! {
@@ -702,6 +704,9 @@ fn parse_cached(src: &str) -> std::rc::Rc<Result<Node, String>> {
             return v.clone();
         }
         let rc = std::rc::Rc::new(parse(src));
+        if cache.len() >= FORMULA_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
         cache.insert(src.to_string(), rc.clone());
         rc
     })

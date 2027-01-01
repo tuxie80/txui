@@ -4,7 +4,7 @@ use sqlx::{MySqlPool, Row as SqlxRow, Column, TypeInfo};
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use std::time::Instant;
 
-use super::types::{ColumnInfo, ConnectionConfig, LiveSession, PingResult, QueryResult, Row, SchemaNode, SslMode};
+use super::types::{ConnectionConfig, LiveSession, PingResult, QueryResult, SchemaNode, SslMode};
 
 fn build_options(
     config:   &ConnectionConfig,
@@ -101,7 +101,7 @@ fn build_options(
 
 /// Validate one `extra_params` entry for use in `SET SESSION <key> = <value>`.
 /// Keys must be bare identifiers (optionally dotted for sysvar scopes);
-/// values must not be able to break out of the single statement.
+/// values must not be able to break out of the single assignment or call functions.
 pub fn valid_session_param(key: &str, value: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {
@@ -113,8 +113,19 @@ pub fn valid_session_param(key: &str, value: &str) -> bool {
     }
     !value.chars().any(|c| {
         c.is_control()
-            || matches!(c, ';' | '\'' | '"' | '`')
+            || matches!(c, ';' | '\'' | '"' | '`' | ',' | '#' | '(' | ')')
     }) && !value.contains("--") && !value.contains("/*") && !value.contains("*/")
+}
+
+/// Guard `init_sql` with the same read-only and prod rules enforced on user
+/// statements so an `init_sql` cannot silently execute writes on a read-only
+/// connection or destructive DDL on prod.
+fn init_sql_allowed(config: &ConnectionConfig, sql: &str) -> std::result::Result<(), String> {
+    if config.read_only && crate::sqlguard::is_write_for(Some(super::types::Engine::Mysql), sql) {
+        return Err("connection is read-only — write init_sql rejected".into());
+    }
+    let guard = crate::state::SessionGuard::from_config(config);
+    crate::sqlguard::check_prod_limits(&guard, sql)
 }
 
 /// Runs once per new pooled connection: enforce read-only, apply validated
@@ -156,6 +167,26 @@ async fn setup_new_connection(conn: &mut sqlx::mysql::MySqlConnection, config: &
         }
     }
 
+    for (key, value) in &config.extra_params {
+        if !valid_session_param(key, value) {
+            log::warn!("skipping invalid extra_params entry `{key}`");
+            continue;
+        }
+        if config.read_only {
+            let lower = key.trim().to_ascii_lowercase();
+            let bare = lower.strip_prefix("session.").unwrap_or(&lower);
+            if matches!(bare, "transaction_read_only" | "tx_read_only") {
+                log::warn!("skipping extra_params `{key}` on read-only connection");
+                continue;
+            }
+        }
+        if let Err(e) = conn.execute(AssertSqlSafe(format!("SET SESSION {key} = {value}"))).await {
+            log::warn!("SET SESSION {key} failed: {e}");
+        }
+    }
+
+    // Apply read-only AFTER extra_params so no user-supplied session parameter
+    // can turn transaction_read_only back off.
     if config.read_only {
         if let Err(e) = conn.execute("SET SESSION transaction_read_only = 1").await {
             // MariaDB < 10.x only knows the older variable name
@@ -168,19 +199,16 @@ async fn setup_new_connection(conn: &mut sqlx::mysql::MySqlConnection, config: &
         }
     }
 
-    for (key, value) in &config.extra_params {
-        if !valid_session_param(key, value) {
-            log::warn!("skipping invalid extra_params entry `{key}`");
-            continue;
-        }
-        if let Err(e) = conn.execute(AssertSqlSafe(format!("SET SESSION {key} = {value}"))).await {
-            log::warn!("SET SESSION {key} failed: {e}");
-        }
-    }
-
     if let Some(sql) = config.init_sql.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Err(e) = conn.execute(AssertSqlSafe(sql)).await {
-            log::warn!("init_sql failed: {e}");
+        match init_sql_allowed(config, sql) {
+            Ok(()) => {
+                if let Err(e) = conn.execute(AssertSqlSafe(sql)).await {
+                    log::warn!("init_sql failed: {e}");
+                }
+            }
+            Err(reason) => {
+                log::warn!("skipping init_sql: {reason}");
+            }
         }
     }
 }
@@ -292,9 +320,11 @@ pub async fn ping(config: &ConnectionConfig, password: Option<String>) -> PingRe
         Ok(pool) => {
             let version: Result<String, _> = sqlx::query_scalar("SELECT VERSION()")
                 .fetch_one(&pool).await;
+            let latency_ms = start.elapsed().as_millis() as u64;
+            pool.close().await;
             PingResult {
                 ok: true,
-                latency_ms: start.elapsed().as_millis() as u64,
+                latency_ms,
                 server_version: version.ok(),
                 error: None,
             }
@@ -331,99 +361,42 @@ where
     E: sqlx::Executor<'e, Database = sqlx::MySql>,
 {
     use futures_util::TryStreamExt;
-    let start = Instant::now();
 
     // Single-pass execution: the stream yields rows for result sets and a
     // summary (rows_affected) for DML — never runs the statement twice.
+    // Per-SET column capture, row/byte capping, and multi-set finalization are
+    // handled by the shared `MultiSetCollector` in `db/util.rs`.
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(executor);
-    let mut affected: Option<u64> = None;
-    // execution_ms = time until the FIRST row (or stream completion for
-    // non-SELECT); fetch_ms = the rest of the stream + decode.
-    let mut first_row_ms: Option<u64> = None;
-    // Per-SET column capture, not per-statement: a multi-set batch (CALL
-    // proc() — CLIENT_MULTI_STATEMENTS is on — or multi-statement text with
-    // a `USE db;` prefix) hands every set its own column metadata, and
-    // decoding a later set against the FIRST set's capture padded short rows
-    // with fabricated NULLs and silently dropped extra columns. A row whose
-    // column list differs from the current set's starts a new set.
-    let mut sets: Vec<(Vec<ColumnInfo>, Vec<MySqlTypeClass>, Vec<Row>)> = Vec::new();
-    let mut set_complete = false;
-    let mut total_rows = 0usize;
-    let mut total_bytes = 0usize;
-    let mut truncated = false;
+    let mut collector = super::util::MultiSetCollector::<Vec<MySqlTypeClass>>::new(max_rows);
     while let Some(item) = stream.try_next().await? {
         match item {
-            sqlx::Either::Left(done) => {
-                affected = Some(affected.unwrap_or(0) + done.rows_affected());
-                set_complete = sets.last().is_some_and(|(_, _, rows)| !rows.is_empty());
-            }
+            sqlx::Either::Left(done) => collector.on_done(done.rows_affected()),
             sqlx::Either::Right(row) => {
-                if first_row_ms.is_none() {
-                    first_row_ms = Some(start.elapsed().as_millis() as u64);
-                }
-                if set_complete || sets.last().is_none_or(|(cols, _, _)| !same_columns(cols, &row)) {
-                    set_complete = false;
-                    let columns: Vec<ColumnInfo> = row.columns().iter().map(|c| ColumnInfo {
-                        name:      c.name().to_string(),
-                        type_name: c.type_info().name().to_string(),
-                        nullable:  true,
-                    }).collect();
-                    // Classify each column's type once, not once per cell.
-                    let classes = columns.iter()
-                        .map(|c| classify_mysql_type(&c.type_name))
-                        .collect();
-                    sets.push((columns, classes, Vec::new()));
-                }
-                // The cap counts the TOTAL across sets. The first set stays at
-                // the top level for compatibility; additional sets follow.
-                if max_rows.is_some_and(|cap| total_rows >= cap) {
-                    truncated = true;
+                let cols = row.columns().iter().map(|c| (c.name(), c.type_info().name()));
+                let keep_going = collector.push_row(
+                    cols,
+                    |columns| {
+                        // Classify each column's type once per set, not once per cell.
+                        columns
+                            .iter()
+                            .map(|c| classify_mysql_type(&c.type_name))
+                            .collect()
+                    },
+                    |_columns, classes| {
+                        classes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &class)| json_value_from_mysql_row(&row, i, class))
+                            .collect()
+                    },
+                );
+                if !keep_going {
                     break;
                 }
-                let (_, classes, _) = sets.last().expect("a row always has a set");
-                let decoded: Row = classes.iter().enumerate().map(|(i, &class)| {
-                    json_value_from_mysql_row(&row, i, class)
-                }).collect();
-                total_bytes += crate::db::types::row_bytes(&decoded);
-                if total_bytes > crate::db::types::MAX_RESULT_BYTES {
-                    truncated = true;
-                    break;
-                }
-                let (_, _, rows) = sets.last_mut().expect("a row always has a set");
-                rows.push(decoded);
-                total_rows += 1;
             }
         }
     }
-    let execution_ms = first_row_ms.unwrap_or_else(|| start.elapsed().as_millis() as u64);
-
-    let fetch_ms = start.elapsed().as_millis() as u64 - execution_ms;
-    let mut result_sets: Vec<QueryResult> = sets.into_iter()
-        .filter(|(cols, _, _)| !cols.is_empty())
-        .map(|(columns, _, rows)| QueryResult {
-            result_sets: vec![], columns, rows, rows_affected: None,
-            execution_ms, fetch_ms, warnings: vec![], truncated, geo_bbox: None,
-        })
-        .collect();
-    if !result_sets.is_empty() {
-        let mut first = result_sets.remove(0);
-        first.result_sets = result_sets;
-        return Ok(first);
-    }
-    Ok(QueryResult { result_sets: vec![],
-        columns: vec![], rows: vec![], rows_affected: affected,
-        execution_ms, fetch_ms: 0, warnings: vec![], truncated: false, geo_bbox: None,
-    })
-}
-
-/// Same column list as the current set's capture? Compared per row: a
-/// multi-set statement's later sets must never decode against an earlier
-/// set's metadata.
-fn same_columns(cols: &[ColumnInfo], row: &sqlx::mysql::MySqlRow) -> bool {
-    let rc = row.columns();
-    cols.len() == rc.len()
-        && cols.iter().zip(rc.iter())
-            .all(|(a, c)| a.name == c.name() && a.type_name == c.type_info().name())
+    Ok(collector.finish())
 }
 
 /// `SHOW WARNINGS` on the same connection right after a statement — one
@@ -1094,7 +1067,28 @@ mod tests {
         assert!(!valid_session_param("sql_mode", "say \"hi\""));
         assert!(!valid_session_param("sql_mode", "a\nb"));
         assert!(!valid_session_param("sql_mode", "a\0b"));
-        assert!(valid_session_param("sql_mode", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"));
+        // Comma separates SET assignments in MySQL (`SET a = 1, transaction_read_only = 0`),
+        // `#` starts a MySQL comment, and parentheses permit function calls like `SLEEP(5)`.
+        assert!(!valid_session_param("sql_mode", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"));
+        assert!(!valid_session_param("wait_timeout", "60, transaction_read_only = 0"));
+        assert!(!valid_session_param("wait_timeout", "60 # comment"));
+        assert!(!valid_session_param("wait_timeout", "SLEEP(5)"));
+    }
+
+    #[test]
+    fn init_sql_respects_read_only_and_prod_limits() {
+        use super::init_sql_allowed;
+        use crate::db::types::{ConnectionConfig, Engine};
+
+        let mut ro = ConnectionConfig::new(Engine::Mysql, "ro");
+        ro.read_only = true;
+        assert!(init_sql_allowed(&ro, "SELECT 1").is_ok());
+        assert!(init_sql_allowed(&ro, "DELETE FROM orders WHERE id = 1").is_err());
+
+        let mut prod = ConnectionConfig::new(Engine::Mysql, "prod");
+        prod.environment = Some("prod".into());
+        assert!(init_sql_allowed(&prod, "SET SESSION time_zone = '+00:00'").is_ok());
+        assert!(init_sql_allowed(&prod, "DROP TABLE orders").is_err());
     }
 
     // "localhost" is pinned to 127.0.0.1 for plain TCP so pooled re-dials

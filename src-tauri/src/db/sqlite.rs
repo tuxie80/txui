@@ -23,7 +23,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::types::{
-    json_f64, ColumnInfo, ConnectionConfig, PingResult, QueryResult, Row, SchemaNode,
+    json_f64, ConnectionConfig, PingResult, QueryResult, SchemaNode,
 };
 
 /// Objects SQLite keeps for its own bookkeeping. Hidden from the tree for the
@@ -136,10 +136,11 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
     use futures_util::TryStreamExt;
-    let start = Instant::now();
 
     // Same single-pass shape as the other engines: the stream yields rows for
     // result sets and a summary for DML, so a statement never runs twice.
+    // Per-SET column capture, row/byte capping, and multi-set finalization are
+    // handled by the shared `MultiSetCollector` in `db/util.rs`.
     //
     // `AssertSqlSafe` is sqlx 0.9 asking whether this string was built by
     // concatenation. It was not built at all — it is what the user typed, and
@@ -148,79 +149,28 @@ where
     // read-only flag, the write guard and the pre-flight, none of which are
     // string inspection. See `db/mod.rs`.
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(executor);
-    let mut affected: Option<u64> = None;
-    let mut first_row_ms: Option<u64> = None;
-    // Per-SET column capture, like the MySQL/PG drivers: a multi-statement
-    // string hands every set its own column metadata, and decoding a later
-    // set against the FIRST set's capture padded short rows with fabricated
-    // NULLs and silently dropped extra columns.
-    let mut sets: Vec<(Vec<ColumnInfo>, Vec<Row>)> = Vec::new();
-    let mut set_complete = false;
-    let mut total_rows = 0usize;
-    let mut truncated = false;
+    let mut collector = super::util::MultiSetCollector::<()>::new(max_rows);
     while let Some(item) = stream.try_next().await? {
         match item {
-            sqlx::Either::Left(done) => {
-                affected = Some(affected.unwrap_or(0) + done.rows_affected());
-                set_complete = sets.last().is_some_and(|(_, rows)| !rows.is_empty());
-            }
+            sqlx::Either::Left(done) => collector.on_done(done.rows_affected()),
             sqlx::Either::Right(row) => {
-                if first_row_ms.is_none() {
-                    first_row_ms = Some(start.elapsed().as_millis() as u64);
-                }
-                if set_complete || sets.last().is_none_or(|(cols, _)| !same_columns(cols, &row)) {
-                    set_complete = false;
-                    sets.push((row
-                        .columns()
-                        .iter()
-                        .map(|c| ColumnInfo {
-                            name: c.name().to_string(),
-                            type_name: c.type_info().name().to_string(),
-                            nullable: true,
-                        })
-                        .collect(), Vec::new()));
-                }
-                // The cap counts the TOTAL across sets. The first set stays at
-                // the top level for compatibility; additional sets follow.
-                if max_rows.is_some_and(|cap| total_rows >= cap) {
-                    truncated = true;
+                let cols = row.columns().iter().map(|c| (c.name(), c.type_info().name()));
+                let keep_going = collector.push_row(
+                    cols,
+                    |_| (),
+                    |columns, _| {
+                        (0..columns.len())
+                            .map(|i| json_from_sqlite_row(&row, i))
+                            .collect()
+                    },
+                );
+                if !keep_going {
                     break;
                 }
-                let (columns, rows) = sets.last_mut().expect("a row always has a set");
-                rows.push((0..columns.len()).map(|i| json_from_sqlite_row(&row, i)).collect());
-                total_rows += 1;
             }
         }
     }
-    let execution_ms = first_row_ms.unwrap_or_else(|| start.elapsed().as_millis() as u64);
-
-    let fetch_ms = start.elapsed().as_millis() as u64 - execution_ms;
-    let mut result_sets: Vec<QueryResult> = sets.into_iter()
-        .filter(|(cols, _)| !cols.is_empty())
-        .map(|(columns, rows)| QueryResult {
-            result_sets: vec![], columns, rows, rows_affected: None,
-            execution_ms, fetch_ms, warnings: vec![], truncated, geo_bbox: None,
-        })
-        .collect();
-    if !result_sets.is_empty() {
-        let mut first = result_sets.remove(0);
-        first.result_sets = result_sets;
-        return Ok(first);
-    }
-    Ok(QueryResult { result_sets: vec![],
-        columns: vec![], rows: vec![], rows_affected: affected,
-        execution_ms, fetch_ms: 0, warnings: vec![], truncated: false, geo_bbox: None,
-    })
-}
-
-/// Same column list as the current set's capture? Compared per row: a
-/// multi-set statement's later sets must never decode against an earlier
-/// set's metadata.
-fn same_columns(cols: &[ColumnInfo], row: &SqliteRow) -> bool {
-    let rc = row.columns();
-    cols.len() == rc.len()
-        && cols.iter().zip(rc.iter())
-            .all(|(a, c)| a.type_name == c.type_info().name() && a.name == c.name())
+    Ok(collector.finish())
 }
 
 pub fn json_from_row_pub(row: &SqliteRow, i: usize) -> serde_json::Value {

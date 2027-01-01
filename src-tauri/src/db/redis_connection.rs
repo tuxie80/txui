@@ -114,54 +114,38 @@ async fn discover_master(settings: &SentinelSettings) -> RedisResult<Multiplexed
 
 pub struct SentinelConnection {
     settings: SentinelSettings,
-    connection: Option<MultiplexedConnection>,
+    connection: Option<(u64, MultiplexedConnection)>,
+    generation: u64,
 }
 
 impl SentinelConnection {
     fn new(settings: SentinelSettings) -> Self {
-        Self { settings, connection: None }
+        Self { settings, connection: None, generation: 0 }
     }
 
     async fn connect(&mut self) -> RedisResult<()> {
-        self.connection = Some(discover_master(&self.settings).await?);
+        let master = discover_master(&self.settings).await?;
+        self.generation = self.generation.wrapping_add(1);
+        self.connection = Some((self.generation, master));
         Ok(())
     }
 
-    fn invalidate(&mut self, error: &RedisError) {
+    async fn get_connection(&mut self) -> RedisResult<(u64, MultiplexedConnection)> {
+        if self.connection.is_none() {
+            self.connect().await?;
+        }
+        Ok(self.connection.as_ref().expect("connected").clone())
+    }
+
+    fn invalidate(&mut self, conn_gen: u64, error: &RedisError) {
         if error.is_connection_dropped()
             || error.is_connection_refusal()
             || matches!(error.code(), Some("READONLY" | "MASTERDOWN"))
         {
-            self.connection = None;
+            if self.connection.as_ref().is_some_and(|(current, _)| *current == conn_gen) {
+                self.connection = None;
+            }
         }
-    }
-
-    async fn req_command(&mut self, cmd: &Cmd) -> RedisResult<Value> {
-        if self.connection.is_none() {
-            self.connect().await?;
-        }
-        let result = self.connection.as_mut().expect("connected").req_packed_command(cmd).await;
-        if let Err(error) = &result {
-            self.invalidate(error);
-        }
-        result
-    }
-
-    async fn req_commands(
-        &mut self,
-        pipeline: &redis::Pipeline,
-        offset: usize,
-        count: usize,
-    ) -> RedisResult<Vec<Value>> {
-        if self.connection.is_none() {
-            self.connect().await?;
-        }
-        let result = self.connection.as_mut().expect("connected")
-            .req_packed_commands(pipeline, offset, count).await;
-        if let Err(error) = &result {
-            self.invalidate(error);
-        }
-        result
     }
 }
 
@@ -347,7 +331,7 @@ impl RedisConnection {
                     ).await?;
                     parse_cluster_scan_replies(raw)?
                 } else {
-                    let nodes = scans.lock().expect("cluster scan state").get(cursor)?;
+                    let nodes = scans.lock().unwrap_or_else(|e| e.into_inner()).get(cursor)?;
                     let mut replies = Vec::with_capacity(nodes.len());
                     for node in nodes {
                         if node.cursor == 0 {
@@ -372,7 +356,7 @@ impl RedisConnection {
                     keys.extend(node_keys);
                     NodeCursor { address, cursor }
                 }).collect();
-                let next = scans.lock().expect("cluster scan state").finish(cursor, nodes);
+                let next = scans.lock().unwrap_or_else(|e| e.into_inner()).finish(cursor, nodes);
                 Ok((next, keys))
             }
             _ => {
@@ -439,7 +423,14 @@ impl ConnectionLike for RedisConnection {
             match self {
                 Self::Standalone(connection) => connection.req_packed_command(cmd).await,
                 Self::Cluster { connection, .. } => connection.req_packed_command(cmd).await,
-                Self::Sentinel { connection, .. } => connection.lock().await.req_command(cmd).await,
+                Self::Sentinel { connection, .. } => {
+                    let (conn_gen, mut conn) = connection.lock().await.get_connection().await?;
+                    let result = conn.req_packed_command(cmd).await;
+                    if let Err(error) = &result {
+                        connection.lock().await.invalidate(conn_gen, error);
+                    }
+                    result
+                }
             }
         }.boxed()
     }
@@ -454,8 +445,14 @@ impl ConnectionLike for RedisConnection {
             match self {
                 Self::Standalone(connection) => connection.req_packed_commands(pipeline, offset, count).await,
                 Self::Cluster { connection, .. } => connection.req_packed_commands(pipeline, offset, count).await,
-                Self::Sentinel { connection, .. } => connection.lock().await
-                    .req_commands(pipeline, offset, count).await,
+                Self::Sentinel { connection, .. } => {
+                    let (conn_gen, mut conn) = connection.lock().await.get_connection().await?;
+                    let result = conn.req_packed_commands(pipeline, offset, count).await;
+                    if let Err(error) = &result {
+                        connection.lock().await.invalidate(conn_gen, error);
+                    }
+                    result
+                }
             }
         }.boxed()
     }

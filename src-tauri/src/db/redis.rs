@@ -243,7 +243,19 @@ pub async fn ping(config: &ConnectionConfig, password: Option<String>) -> PingRe
 /// Arguments are tokenised by `redisguard::split_args`, not `split_whitespace`:
 /// the latter turned `SET greeting "hello world"` into four arguments and
 /// stored the literal `"hello`, silently writing the wrong value.
-pub async fn execute(mut mgr: RedisConnection, sql: &str) -> Result<QueryResult> {
+pub async fn execute(mgr: RedisConnection, sql: &str) -> Result<QueryResult> {
+    execute_capped(mgr, sql, None).await
+}
+
+/// As `execute`, capping materialised results to `max_rows` rows and
+/// `MAX_RESULT_BYTES` (64 MiB), setting `truncated = true` when either cap
+/// is reached so runaway replies (`KEYS *`, `HGETALL`, `LRANGE 0 -1`, huge
+/// blobs) cannot OOM the app.
+pub async fn execute_capped(
+    mut mgr: RedisConnection,
+    sql: &str,
+    max_rows: Option<usize>,
+) -> Result<QueryResult> {
     let start = Instant::now();
     let parts = crate::redisguard::split_args(sql).map_err(|e| anyhow::anyhow!(e))?;
     if parts.is_empty() {
@@ -262,56 +274,339 @@ pub async fn execute(mut mgr: RedisConnection, sql: &str) -> Result<QueryResult>
     }
 
     let raw: redis::Value = cmd.query_async(&mut mgr).await?;
-    let json = redis_value_to_json(raw);
+    Ok(materialize_and_shape(
+        &parts,
+        raw,
+        start.elapsed().as_millis() as u64,
+        max_rows,
+        super::types::MAX_RESULT_BYTES,
+    ))
+}
+
+fn is_pair_shaped_command(parts: &[String]) -> bool {
+    matches!(
+        crate::redisguard::display_name(parts).as_str(),
+        "CONFIG GET" | "MEMORY STATS" | "XINFO STREAM"
+    )
+}
+
+fn floor_char_boundary(s: &str, max_len: usize) -> usize {
+    if max_len >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_len;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Convert a `redis::Value` to JSON and shape it into a `QueryResult` while
+/// enforcing both `max_rows` and `max_bytes`.
+fn materialize_and_shape(
+    parts: &[String],
+    raw: redis::Value,
+    execution_ms: u64,
+    max_rows: Option<usize>,
+    max_bytes: usize,
+) -> QueryResult {
+    let pair_cmd = is_pair_shaped_command(parts);
+    let max_top_items = max_rows.map(|cap| if pair_cmd { cap.saturating_mul(2) } else { cap });
+    let (json, pre_truncated) =
+        redis_value_to_json_capped(raw, max_top_items, pair_cmd, max_bytes);
 
     // Shape the reply into a grid. Returning one row with one JSON cell was
     // fine for `GET key` and useless for everything a DBA runs — SLOWLOG GET
     // and CLIENT LIST arrived as a single unreadable cell.
-    Ok(super::redis_shape::shape(&parts, json, start.elapsed().as_millis() as u64))
+    let mut res = super::redis_shape::shape(parts, json, execution_ms);
+    enforce_result_caps(&mut res, max_rows, max_bytes, pre_truncated);
+    res
 }
 
+fn enforce_result_caps(
+    res: &mut QueryResult,
+    max_rows: Option<usize>,
+    max_bytes: usize,
+    pre_truncated: bool,
+) {
+    let mut truncated = pre_truncated;
+    if let Some(cap) = max_rows {
+        if res.rows.len() > cap {
+            res.rows.truncate(cap);
+            truncated = true;
+        }
+    }
+    let mut total_bytes = 0usize;
+    let mut keep = 0usize;
+    for row in &res.rows {
+        let rb = super::types::row_bytes(row);
+        let next = total_bytes.saturating_add(rb);
+        if next > max_bytes {
+            truncated = true;
+            break;
+        }
+        total_bytes = next;
+        keep += 1;
+    }
+    if keep < res.rows.len() {
+        res.rows.truncate(keep);
+        truncated = true;
+    }
+    res.truncated = truncated;
+}
+
+#[cfg(test)]
 fn redis_value_to_json(val: redis::Value) -> serde_json::Value {
+    redis_value_to_json_capped(val, None, false, super::types::MAX_RESULT_BYTES).0
+}
+
+fn redis_value_to_json_capped(
+    val: redis::Value,
+    max_top_items: Option<usize>,
+    keep_even_top_array: bool,
+    max_bytes: usize,
+) -> (serde_json::Value, bool) {
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    let json = convert_redis_value(
+        val,
+        0,
+        max_top_items,
+        keep_even_top_array,
+        max_bytes,
+        &mut total_bytes,
+        &mut truncated,
+    );
+    (json, truncated)
+}
+
+fn convert_redis_value(
+    val: redis::Value,
+    depth: usize,
+    max_top_items: Option<usize>,
+    keep_even_top_array: bool,
+    max_bytes: usize,
+    total_bytes: &mut usize,
+    truncated: &mut bool,
+) -> serde_json::Value {
     use redis::Value;
     use serde_json::Value as J;
+
+    let reserve_top_scalar = |max_bytes: usize| max_bytes.saturating_sub(4);
+
     match val {
-        Value::Nil                => J::Null,
-        Value::Int(i)             => J::from(i),
+        Value::Nil => {
+            *total_bytes = total_bytes.saturating_add(4);
+            J::Null
+        }
+        Value::Int(i) => {
+            let v = J::from(i);
+            *total_bytes = total_bytes.saturating_add(super::types::json_value_bytes(&v));
+            v
+        }
         // The MySQL Binary arm's rule: valid UTF-8 is text (most Redis values
         // are), anything else is lowercase hex — from_utf8_lossy would render
         // bytes that are not what is stored, indistinguishable from real text.
-        Value::BulkString(b)      => J::String(match String::from_utf8(b) {
-            Ok(s) => s,
-            Err(e) => hex::encode(e.into_bytes()),
-        }),
-        Value::SimpleString(s)    => J::String(s),
-        Value::Array(arr)         => J::Array(arr.into_iter().map(redis_value_to_json).collect()),
-        Value::Boolean(b)         => J::Bool(b),
-        Value::Double(d)          => super::types::json_f64(d),
-        Value::BigNumber(n)       => J::String(n.to_string()),
-        Value::VerbatimString { text, .. } => J::String(text),
-        Value::Map(pairs)         => {
+        Value::BulkString(b) => {
+            let budget = if depth == 0 {
+                reserve_top_scalar(max_bytes)
+            } else {
+                max_bytes.saturating_sub(*total_bytes).saturating_sub(2)
+            };
+            if b.len() > budget {
+                *truncated = true;
+                if depth > 0 {
+                    *total_bytes = max_bytes.saturating_add(1);
+                    return J::Null;
+                }
+                let slice = &b[..budget.min(b.len())];
+                let text = match std::str::from_utf8(slice) {
+                    Ok(s) => s.to_string(),
+                    Err(e) if e.error_len().is_none() => {
+                        std::str::from_utf8(&slice[..e.valid_up_to()])
+                            .unwrap_or_default()
+                            .to_string()
+                    }
+                    Err(_) => hex::encode(&b[..(budget / 2).min(b.len())]),
+                };
+                *total_bytes = total_bytes.saturating_add(text.len() + 2);
+                return J::String(text);
+            }
+            let text = match String::from_utf8(b) {
+                Ok(s) => s,
+                Err(e) => {
+                    let raw = e.into_bytes();
+                    if raw.len().saturating_mul(2) > budget {
+                        *truncated = true;
+                        if depth > 0 {
+                            *total_bytes = max_bytes.saturating_add(1);
+                            return J::Null;
+                        }
+                        hex::encode(&raw[..(budget / 2).min(raw.len())])
+                    } else {
+                        hex::encode(raw)
+                    }
+                }
+            };
+            *total_bytes = total_bytes.saturating_add(text.len() + 2);
+            J::String(text)
+        }
+        Value::SimpleString(s) => {
+            let budget = if depth == 0 {
+                reserve_top_scalar(max_bytes)
+            } else {
+                max_bytes.saturating_sub(*total_bytes).saturating_sub(2)
+            };
+            let text = if s.len() > budget {
+                *truncated = true;
+                if depth > 0 {
+                    *total_bytes = max_bytes.saturating_add(1);
+                    return J::Null;
+                }
+                s[..floor_char_boundary(&s, budget)].to_string()
+            } else {
+                s
+            };
+            *total_bytes = total_bytes.saturating_add(text.len() + 2);
+            J::String(text)
+        }
+        Value::Array(arr) | Value::Set(arr) | Value::Push { data: arr, .. } => {
+            let cap = if depth == 0 { max_top_items } else { None };
+            let mut out = Vec::with_capacity(cap.map_or(arr.len(), |c| arr.len().min(c)));
+            *total_bytes = total_bytes.saturating_add(2);
+            for item in arr {
+                if cap.is_some_and(|limit| out.len() >= limit) {
+                    *truncated = true;
+                    break;
+                }
+                if *total_bytes >= max_bytes {
+                    *truncated = true;
+                    break;
+                }
+                let before_bytes = *total_bytes;
+                let before_trunc = *truncated;
+                let converted = convert_redis_value(
+                    item,
+                    depth + 1,
+                    None,
+                    false,
+                    max_bytes,
+                    total_bytes,
+                    truncated,
+                );
+                if *total_bytes > max_bytes || (*truncated && !before_trunc) {
+                    *total_bytes = before_bytes;
+                    *truncated = true;
+                    break;
+                }
+                out.push(converted);
+            }
+            if depth == 0 && keep_even_top_array && out.len() % 2 == 1 {
+                out.pop();
+            }
+            J::Array(out)
+        }
+        Value::Boolean(b) => {
+            *total_bytes = total_bytes.saturating_add(if b { 4 } else { 5 });
+            J::Bool(b)
+        }
+        Value::Double(d) => {
+            let v = super::types::json_f64(d);
+            *total_bytes = total_bytes.saturating_add(super::types::json_value_bytes(&v));
+            v
+        }
+        Value::BigNumber(n) => {
+            let s = n.to_string();
+            *total_bytes = total_bytes.saturating_add(s.len() + 2);
+            J::String(s)
+        }
+        Value::VerbatimString { text, .. } => {
+            let budget = if depth == 0 {
+                reserve_top_scalar(max_bytes)
+            } else {
+                max_bytes.saturating_sub(*total_bytes).saturating_sub(2)
+            };
+            let s = if text.len() > budget {
+                *truncated = true;
+                if depth > 0 {
+                    *total_bytes = max_bytes.saturating_add(1);
+                    return J::Null;
+                }
+                text[..floor_char_boundary(&text, budget)].to_string()
+            } else {
+                text
+            };
+            *total_bytes = total_bytes.saturating_add(s.len() + 2);
+            J::String(s)
+        }
+        Value::Map(pairs) => {
+            let cap = if depth == 0 { max_top_items } else { None };
             let mut map = serde_json::Map::new();
+            *total_bytes = total_bytes.saturating_add(2);
             for (k, v) in pairs {
+                if cap.is_some_and(|limit| map.len() >= limit) {
+                    *truncated = true;
+                    break;
+                }
+                if *total_bytes >= max_bytes {
+                    *truncated = true;
+                    break;
+                }
+                let before_bytes = *total_bytes;
+                let before_trunc = *truncated;
                 let key = match k {
                     Value::BulkString(b) => String::from_utf8_lossy(&b).into_owned(),
                     Value::SimpleString(s) => s,
                     other => format!("{:?}", other),
                 };
-                map.insert(key, redis_value_to_json(v));
+                *total_bytes = total_bytes.saturating_add(key.len() + 3);
+                if *total_bytes > max_bytes {
+                    *total_bytes = before_bytes;
+                    *truncated = true;
+                    break;
+                }
+                let converted = convert_redis_value(
+                    v,
+                    depth + 1,
+                    None,
+                    false,
+                    max_bytes,
+                    total_bytes,
+                    truncated,
+                );
+                if *total_bytes > max_bytes || (*truncated && !before_trunc) {
+                    *total_bytes = before_bytes;
+                    *truncated = true;
+                    break;
+                }
+                map.insert(key, converted);
             }
             J::Object(map)
         }
-        Value::Set(items) => J::Array(items.into_iter().map(redis_value_to_json).collect()),
-        Value::Okay        => J::String("OK".into()),
-        Value::Push { data, .. } => J::Array(data.into_iter().map(redis_value_to_json).collect()),
-        Value::Attribute { data, .. } => redis_value_to_json(*data),
+        Value::Okay => {
+            *total_bytes = total_bytes.saturating_add(4);
+            J::String("OK".into())
+        }
+        Value::Attribute { data, .. } => convert_redis_value(
+            *data,
+            depth,
+            max_top_items,
+            keep_even_top_array,
+            max_bytes,
+            total_bytes,
+            truncated,
+        ),
         // A server error is data the user asked for — render the reply the
         // way Redis sent it ("WRONGTYPE Operation against …"), not a bare tag
         // that discards the message.
-        Value::ServerError(e) => J::String(match e.details() {
-            Some(d) => format!("{} {d}", e.code()),
-            None => e.code().to_string(),
-        }),
+        Value::ServerError(e) => {
+            let s = match e.details() {
+                Some(d) => format!("{} {d}", e.code()),
+                None => e.code().to_string(),
+            };
+            *total_bytes = total_bytes.saturating_add(s.len() + 2);
+            J::String(s)
+        }
     }
 }
 
@@ -628,6 +923,89 @@ mod tests {
         // A bare code with no detail still renders the code.
         let bare = redis::parse_redis_value(b"-TRYAGAIN\r\n").unwrap();
         assert_eq!(redis_value_to_json(bare), serde_json::json!("TRYAGAIN"));
+    }
+
+    #[test]
+    fn materialize_caps_large_arrays_by_max_rows_and_sets_truncated() {
+        let parts: Vec<String> = vec!["KEYS".into(), "*".into()];
+        let arr = redis::Value::Array(
+            (0..50)
+                .map(|i| redis::Value::BulkString(format!("key:{i}").into_bytes()))
+                .collect(),
+        );
+        let res = materialize_and_shape(&parts, arr, 2, Some(10), crate::db::types::MAX_RESULT_BYTES);
+        assert!(res.truncated);
+        assert_eq!(res.rows.len(), 10);
+        assert_eq!(res.rows[0][0], serde_json::json!("key:0"));
+        assert_eq!(res.rows[9][0], serde_json::json!("key:9"));
+
+        // Pair-shaped commands (CONFIG GET) preserve even key/value pairs under max_rows.
+        let cfg_parts: Vec<String> = vec!["CONFIG".into(), "GET".into(), "*".into()];
+        let pairs = redis::Value::Array(
+            (0..20)
+                .flat_map(|i| [
+                    redis::Value::BulkString(format!("param{i}").into_bytes()),
+                    redis::Value::BulkString(format!("val{i}").into_bytes()),
+                ])
+                .collect(),
+        );
+        let res = materialize_and_shape(&cfg_parts, pairs, 1, Some(3), crate::db::types::MAX_RESULT_BYTES);
+        assert!(res.truncated);
+        assert_eq!(res.columns.len(), 2);
+        assert_eq!(res.rows.len(), 3);
+        assert_eq!(res.rows[2], vec![serde_json::json!("param2"), serde_json::json!("val2")]);
+
+        // Post-shape expansion (CLIENT LIST lines) is also capped by max_rows.
+        let cl_parts: Vec<String> = vec!["CLIENT".into(), "LIST".into()];
+        let lines = (0..12)
+            .map(|i| format!("id={i} addr=127.0.0.1:{}", 5000 + i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let res = materialize_and_shape(
+            &cl_parts,
+            redis::Value::BulkString(lines.into_bytes()),
+            1,
+            Some(4),
+            crate::db::types::MAX_RESULT_BYTES,
+        );
+        assert!(res.truncated);
+        assert_eq!(res.rows.len(), 4);
+    }
+
+    #[test]
+    fn materialize_caps_by_max_bytes_for_arrays_maps_and_bulk_scalars() {
+        // Large array of bulk strings stops once the byte budget is exceeded.
+        let parts: Vec<String> = vec!["LRANGE".into(), "big".into(), "0".into(), "-1".into()];
+        let arr = redis::Value::Array(
+            (0..20)
+                .map(|_| redis::Value::BulkString(vec![b'a'; 32]))
+                .collect(),
+        );
+        let res = materialize_and_shape(&parts, arr, 0, None, 128);
+        assert!(res.truncated);
+        assert!(!res.rows.is_empty() && res.rows.len() < 20, "got {} rows", res.rows.len());
+
+        // RESP3 map (e.g. HGETALL) respects the byte budget too.
+        let hparts: Vec<String> = vec!["HGETALL".into(), "h".into()];
+        let map = redis::Value::Map(
+            (0..20)
+                .map(|i| (
+                    redis::Value::BulkString(format!("f{i}").into_bytes()),
+                    redis::Value::BulkString(vec![b'z'; 32]),
+                ))
+                .collect(),
+        );
+        let res = materialize_and_shape(&hparts, map, 0, None, 128);
+        assert!(res.truncated);
+        assert!(!res.rows.is_empty() && res.rows.len() < 20, "got {} rows", res.rows.len());
+
+        // Single oversized BulkString (GET huge_key) truncates cleanly instead of OOMing.
+        let get_parts: Vec<String> = vec!["GET".into(), "huge".into()];
+        let huge = redis::Value::BulkString(vec![b'x'; 256]);
+        let res = materialize_and_shape(&get_parts, huge, 0, None, 64);
+        assert!(res.truncated);
+        assert_eq!(res.rows.len(), 1);
+        assert!(res.rows[0][0].as_str().unwrap().len() <= 60);
     }
 
     /// The Test button must not hang on a dead host: ping to an unroutable

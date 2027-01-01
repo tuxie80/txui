@@ -226,31 +226,27 @@ fn sql_str(v: &str) -> String {
 
 /// Every Parquet file under `root`, recursively, sorted for a stable order.
 /// Extensions matched case-insensitively: .parquet, .parq, .pq.
+/// Does not follow symlinks so cyclic directory links cannot loop forever.
 fn walk_parquet_files(root: &Path, cap: usize) -> Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .map_err(|e| anyhow!("cannot list {}: {e}", dir.display()))?
-        {
-            let path = entry.map_err(|e| anyhow!("cannot list {}: {e}", dir.display()))?.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            if matches!(ext.as_deref(), Some("parquet") | Some("parq") | Some("pq")) {
-                out.push(path);
-                if out.len() > cap {
-                    bail!(
-                        "more than {cap} Parquet files under {} — that is the dataset cap; \
-                         open a smaller subtree",
-                        root.display()
-                    );
-                }
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|e| anyhow!("cannot list {}: {e}", root.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.into_path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("parquet") | Some("parq") | Some("pq")) {
+            out.push(path);
+            if out.len() > cap {
+                bail!(
+                    "more than {cap} Parquet files under {} — that is the dataset cap; \
+                     open a smaller subtree",
+                    root.display()
+                );
             }
         }
     }
@@ -637,6 +633,10 @@ pub fn get_ddl(src: &ParquetSource) -> String {
 /// The complete vocabulary. Anything else is an error — including SQL, which
 /// is rejected by name so the message is "Parquet is not a query engine"
 /// rather than a parse failure.
+/// Hard upper bound on `PREVIEW <n>` so an oversized literal cannot request an
+/// unbounded decode into memory.
+const MAX_PREVIEW_ROWS: usize = 1_000_000;
+
 pub const COMMANDS: &[&str] = &[
     "FILEINFO", "SCHEMA", "ROWGROUPS", "COLUMNCHUNKS", "STATS", "KEYVALUE", "PREVIEW",
     "PAGES", "ENCODINGS", "CODECS", "NULLS", "CARDINALITY", "SKEW", "SORTING",
@@ -679,9 +679,12 @@ fn execute_dataset(d: &ParquetDataset, command: &str) -> Result<QueryResult> {
         "BLOOM" => per_file(d, bloom),
         "HEALTH" => per_file(d, health),
         "PREVIEW" => {
-            let n = arg.and_then(|a| a.parse::<usize>().ok()).unwrap_or(100);
-            // `n` is a parsed usize — nothing to inject, same rule as the
-            // browser's inlined LIMIT.
+            let n = arg
+                .and_then(|a| a.parse::<usize>().ok())
+                .unwrap_or(100)
+                .min(MAX_PREVIEW_ROWS);
+            // `n` is a bounded parsed usize — nothing to inject, same rule as
+            // the browser's inlined LIMIT.
             let mut r = super::duckdb::execute_params_blocking(
                 &d.duck,
                 &format!("SELECT * FROM dataset LIMIT {n}"),
@@ -793,7 +796,10 @@ fn execute_file(file: &ParquetFile, command: &str) -> Result<QueryResult> {
         "BLOOM" => bloom(file),
         "HEALTH" => health(file),
         "PREVIEW" => {
-            let n = arg.and_then(|a| a.parse::<usize>().ok()).unwrap_or(100);
+            let n = arg
+                .and_then(|a| a.parse::<usize>().ok())
+                .unwrap_or(100)
+                .min(MAX_PREVIEW_ROWS);
             return preview(file, n, 0).map(|mut r| {
                 r.execution_ms = start.elapsed().as_millis() as u64;
                 r
@@ -1400,7 +1406,9 @@ pub fn preview(f: &ParquetFile, limit: usize, offset: usize) -> Result<QueryResu
     let opts = FormatOptions::default().with_null("");
     let mut out: Vec<Row> = Vec::new();
     let mut seen = 0usize;
-    while out.len() < limit {
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    'read: while out.len() < limit {
         // The Stop button's reach: checked between record batches (the decode
         // runs in spawn_blocking, so no oneshot could abort it mid-batch).
         if f.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1419,7 +1427,7 @@ pub fn preview(f: &ParquetFile, limit: usize, offset: usize) -> Result<QueryResu
                 continue;
             }
             if out.len() >= limit {
-                break;
+                break 'read;
             }
             let mut row: Row = Vec::with_capacity(fmts.len());
             for (ci, fm) in fmts.iter().enumerate() {
@@ -1436,6 +1444,11 @@ pub fn preview(f: &ParquetFile, limit: usize, offset: usize) -> Result<QueryResu
                     row.push(s(fm.value(r).to_string()));
                 }
             }
+            total_bytes = total_bytes.saturating_add(super::types::row_bytes(&row));
+            if total_bytes > super::types::MAX_RESULT_BYTES {
+                truncated = true;
+                break 'read;
+            }
             out.push(row);
         }
     }
@@ -1447,7 +1460,7 @@ pub fn preview(f: &ParquetFile, limit: usize, offset: usize) -> Result<QueryResu
         execution_ms: start.elapsed().as_millis() as u64,
         fetch_ms: 0,
         warnings: vec![],
-        truncated: false,
+        truncated,
         // The footer knows the file's whole extent; the page we just read
         // does not. The map fits its first viewport to this.
         geo_bbox: geo_bbox(f),
@@ -1484,13 +1497,18 @@ fn like_match(value: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
-/// Compare two cell strings numerically when both parse as numbers, else
-/// lexically. ISO dates and timestamps sort correctly under the lexical branch.
+/// Compare two cell strings numerically when both parse as numbers (exact
+/// `i128` first, then total-ordered `f64::total_cmp` so `"NaN"` never violates
+/// `slice::sort_by`'s strict weak ordering), else lexically. ISO dates and
+/// timestamps sort correctly under the lexical branch.
 fn cell_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.cmp(b),
+    if let (Ok(x), Ok(y)) = (a.parse::<i128>(), b.parse::<i128>()) {
+        return x.cmp(&y);
     }
+    if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
+        return x.total_cmp(&y);
+    }
+    a.cmp(b)
 }
 
 fn passes(cell: &serde_json::Value, f: &crate::db::types::FilterClause) -> bool {
@@ -1641,7 +1659,9 @@ pub fn preview_filtered(
     let reader = builder.with_row_groups(keep).with_batch_size(8192).build()?;
     let opts = FormatOptions::default().with_null("");
     let mut all: Vec<Row> = Vec::new();
+    let mut total_bytes = 0usize;
     let mut capped = false;
+    let mut byte_capped = false;
     'read: for batch in reader {
         // Cancel between record batches, like preview().
         if f.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1663,6 +1683,12 @@ pub fn preview_filtered(
                 }
             }
             if filt.iter().all(|(i, f)| passes(&row[*i], f)) {
+                total_bytes = total_bytes.saturating_add(super::types::row_bytes(&row));
+                if total_bytes > super::types::MAX_RESULT_BYTES {
+                    capped = true;
+                    byte_capped = true;
+                    break 'read;
+                }
                 all.push(row);
                 if all.len() >= SCAN_CAP { capped = true; break 'read; }
             }
@@ -1690,7 +1716,12 @@ pub fn preview_filtered(
 
     let total = all.len();
     let page: Vec<Row> = all.into_iter().skip(offset).take(limit).collect();
-    let warnings = if capped {
+    let warnings = if byte_capped {
+        vec![format!(
+            "scan capped at {} MiB safety limit — results may be incomplete",
+            super::types::MAX_RESULT_BYTES / 1024 / 1024
+        )]
+    } else if capped {
         vec![format!("scan capped at {SCAN_CAP} matching rows — results may be incomplete")]
     } else { vec![] };
 
@@ -3794,11 +3825,12 @@ fn skew(f: &ParquetFile) -> (Vec<ColumnInfo>, Vec<Row>) {
             .iter()
             .filter_map(|rg| rg.columns().get(li).map(|c| c.compressed_size()))
             .collect();
-        if sizes.is_empty() {
+        let Some((min, max)) = sizes.iter().copied().fold(None, |acc, v| match acc {
+            None => Some((v, v)),
+            Some((lo, hi)) => Some((lo.min(v), hi.max(v))),
+        }) else {
             continue;
-        }
-        let min = *sizes.iter().min().unwrap();
-        let max = *sizes.iter().max().unwrap();
+        };
         let sum: i64 = sizes.iter().sum();
         let avg = sum / sizes.len() as i64;
         rows.push(vec![
@@ -4391,5 +4423,21 @@ mod dataset_tests {
         let err = open_dataset(&root).unwrap_err().to_string();
         assert!(err.contains("bad.parquet"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cell_cmp_sorts_nan_and_large_integers_without_panicking() {
+        // Enough elements to exercise Rust's driftsort/ipnsort ordering checks.
+        let mut vals = vec![
+            "2", "NaN", "1", "-Infinity", "10", "Infinity", "NaN", "0", "-5",
+            "9007199254740993", "9007199254740992", "3.5", "NaN", "-0.0", "100",
+        ];
+        vals.sort_by(|a, b| cell_cmp(a, b));
+        // i128 comparison preserves exact ordering beyond f64's 2^53 precision.
+        let p2 = vals.iter().position(|&v| v == "9007199254740992").unwrap();
+        let p3 = vals.iter().position(|&v| v == "9007199254740993").unwrap();
+        assert!(p2 < p3);
+        assert_eq!(vals.first().copied(), Some("-Infinity"));
+        assert_eq!(vals.last().copied(), Some("NaN"));
     }
 }

@@ -125,15 +125,17 @@ pub fn ident_key(raw: &str, quote: char) -> String {
 // ── Pool SQL ──────────────────────────────────────────────────────────────────
 
 /// The DISTINCT tuple select, unlimited — the shared body of both pool
-/// queries — plus the quoted column list for reuse in the sample wrapper.
-fn distinct_sql(table: &str, columns: &[String], quote: char) -> (String, String) {
+/// queries — plus the individually-quoted column names for reuse in the sample
+/// wrapper (kept as a `Vec<String>` so a column name containing `", "` is never
+/// split apart).
+fn distinct_sql(table: &str, columns: &[String], quote: char) -> (String, Vec<String>) {
     let t = quote_qualified(&ident_parts(table, quote), quote);
     let quoted: Vec<String> = columns.iter()
         .map(|c| quote_qualified(&ident_parts(c, quote), quote))
         .collect();
     let cols = quoted.join(", ");
     let nn = quoted.iter().map(|c| format!("{c} IS NOT NULL")).collect::<Vec<_>>().join(" AND ");
-    (format!("SELECT DISTINCT {cols} FROM {t} WHERE {nn}"), cols)
+    (format!("SELECT DISTINCT {cols} FROM {t} WHERE {nn}"), quoted)
 }
 
 /// The plain pool query: every distinct parent tuple, capped at
@@ -160,15 +162,16 @@ pub fn pool_select_sql(table: &str, columns: &[String], quote: char) -> String {
 /// stable. Zipf picks still skew toward early pool entries, i.e. a fixed
 /// pseudo-random subset of parents owns most children.
 pub fn pool_sample_sql(table: &str, columns: &[String], quote: char, seed: u32) -> String {
-    let (inner, cols) = distinct_sql(table, columns, quote);
+    let (inner, quoted_cols) = distinct_sql(table, columns, quote);
+    let cols = quoted_cols.join(", ");
     let hash = match quote {
         // CONCAT casts numerics implicitly; CHAR(31) (unit separator) keeps
         // tuple boundaries unambiguous. NULLs are excluded by the WHERE.
-        '`' => format!("MD5(CONCAT('fk{seed}', {}))", cols.split(", ").collect::<Vec<_>>().join(", CHAR(31), ")),
+        '`' => format!("MD5(CONCAT('fk{seed}', {}))", quoted_cols.join(", CHAR(31), ")),
         '"' => format!(
             "MD5('fk{seed}' || {})",
-            cols.split(", ").map(|c| format!("{c}::text")).collect::<Vec<_>>().join(" || chr(31) || ")),
-        '[' => format!("HASHBYTES('MD5', CONCAT('fk{seed}', {}))", cols.split(", ").collect::<Vec<_>>().join(", CHAR(31), ")),
+            quoted_cols.iter().map(|c| format!("{c}::text")).collect::<Vec<_>>().join(" || chr(31) || ")),
+        '[' => format!("HASHBYTES('MD5', CONCAT('fk{seed}', {}))", quoted_cols.join(", CHAR(31), ")),
         _ => unreachable!("pool SQL knows three quote styles"),
     };
     // The DISTINCT must be computed before the hash ordering, and MySQL/PG
@@ -413,15 +416,20 @@ pub fn topo_order(tables: &[TopoTable]) -> Result<Vec<usize>, String> {
     }
     // Every leftover node has a leftover predecessor — walk predecessors from
     // the lowest leftover index until a node repeats; that segment is a cycle.
-    let start = (0..n).find(|&i| !done[i]).expect("leftover nodes exist");
+    let Some(start) = (0..n).find(|&i| !done[i]) else {
+        return Ok(order);
+    };
     let mut path: Vec<usize> = Vec::new();
     let mut cur = start;
     while !path.contains(&cur) {
         path.push(cur);
-        cur = *preds[cur].iter().find(|&&p| !done[p])
-            .expect("a leftover node has a leftover predecessor");
+        let Some(&next) = preds[cur].iter().find(|&&p| !done[p]) else {
+            break;
+        };
+        cur = next;
     }
-    let cyc = &path[path.iter().position(|&x| x == cur).unwrap()..];
+    let cyc_start = path.iter().position(|&x| x == cur).unwrap_or(0);
+    let cyc = &path[cyc_start..];
     // The walk went child→parent; present it parent→child and close the loop.
     let mut names: Vec<&str> = cyc.iter().rev().map(|&i| tables[i].label.as_str()).collect();
     if let Some(first) = names.first().copied() {
@@ -547,6 +555,31 @@ mod tests {
         assert_eq!(ms,
             "SELECT TOP (100000) [c] FROM (SELECT DISTINCT [c] FROM [dbo].[t] \
              WHERE [c] IS NOT NULL) AS pool_src ORDER BY HASHBYTES('MD5', CONCAT('fk7', [c]))");
+    }
+
+    #[test]
+    fn pool_sample_sql_preserves_column_names_with_comma_space() {
+        let my = pool_sample_sql("db.t", &["a, b".into(), "c".into()], '`', 42);
+        assert_eq!(
+            my,
+            "SELECT `a, b`, `c` FROM (SELECT DISTINCT `a, b`, `c` FROM `db`.`t` \
+             WHERE `a, b` IS NOT NULL AND `c` IS NOT NULL) AS pool_src \
+             ORDER BY MD5(CONCAT('fk42', `a, b`, CHAR(31), `c`)) LIMIT 100000"
+        );
+        let pg = pool_sample_sql("db.t", &["a, b".into()], '"', 7);
+        assert_eq!(
+            pg,
+            "SELECT \"a, b\" FROM (SELECT DISTINCT \"a, b\" FROM \"db\".\"t\" \
+             WHERE \"a, b\" IS NOT NULL) AS pool_src \
+             ORDER BY MD5('fk7' || \"a, b\"::text) LIMIT 100000"
+        );
+        let ms = pool_sample_sql("dbo.t", &["a, b".into()], '[', 7);
+        assert_eq!(
+            ms,
+            "SELECT TOP (100000) [a, b] FROM (SELECT DISTINCT [a, b] FROM [dbo].[t] \
+             WHERE [a, b] IS NOT NULL) AS pool_src \
+             ORDER BY HASHBYTES('MD5', CONCAT('fk7', [a, b]))"
+        );
     }
 
     #[test]

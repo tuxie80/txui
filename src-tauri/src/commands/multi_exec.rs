@@ -118,8 +118,8 @@ pub async fn multi_execute(
                 Ok(mut r) => {
                     let rows_returned = r.rows.len() as i64;
                     let rows_affected = r.rows_affected.map(|n| n as i64);
-                    let truncated = r.rows.len() > MAX_ROWS_PER_SERVER;
-                    if truncated { r.rows.truncate(MAX_ROWS_PER_SERVER); }
+                    let truncated = r.truncated || r.rows.len() > MAX_ROWS_PER_SERVER;
+                    if r.rows.len() > MAX_ROWS_PER_SERVER { r.rows.truncate(MAX_ROWS_PER_SERVER); }
                     (true, Some(r), truncated, None, rows_returned, rows_affected)
                 }
                 Err(e) => (false, None, false, Some(e), 0, None),
@@ -208,47 +208,48 @@ pub async fn multi_execute(
     Ok(run_id)
 }
 
+/// Effective per-server deadline for a fleet execution: honor per-connection /
+/// app-wide `query_timeout_secs` via `resolve_query_deadline`, falling back to
+/// `PER_SERVER_TIMEOUT_SECS` when unbounded so fleet runs stay bounded.
+fn server_timeout(per_conn: Option<u32>, app_wide: u32) -> std::time::Duration {
+    crate::state::resolve_query_deadline(per_conn, app_wide)
+        .unwrap_or_else(|| std::time::Duration::from_secs(PER_SERVER_TIMEOUT_SECS))
+}
+
 /// Open an ephemeral session, execute with a timeout, always clean up.
 async fn run_one(state: &AppState, conn_id: Uuid, sql: &str) -> Result<QueryResult, crate::apperror::AppError> {
     let config = state.configs.read().await.get(&conn_id).cloned()
         .ok_or_else(|| format!("connection {} not found", conn_id))?;
 
-    // Per-server write guard: never fan a write out to a read-only server.
-    // Engine-aware — a Redis target must be judged by redisguard, since
-    // sqlguard reports FLUSHALL/DEL/SET as reads.
+    // Per-server write + prod guard, shared with `AppState::guard_statement`
+    // so read-only / prod rules cannot drift between single-session and fleet
+    // execution.
     let guard = crate::state::SessionGuard::from_config(&config);
-    if config.engine == crate::db::types::Engine::Redis {
-        let class = crate::redisguard::baseline_catalog().classify_line(sql);
-        if config.read_only && class.mutates() {
-            return Err(format!("Blocked: this connection is read-only ({} command).", class.as_str()).into());
-        }
-        crate::redisguard::check_prod_limits(&guard, sql)?;
-    } else {
-        if config.read_only && crate::sqlguard::is_write_for(Some(config.engine), sql) {
-            return Err("Blocked: this connection is read-only.".into());
-        }
-        // Prod hard limits, straight from the config (no session exists yet).
-        crate::sqlguard::check_prod_limits(&guard, sql)?;
-    }
+    crate::state::guard_statement_for(&guard, None, sql)?;
 
     let session_id = super::connections::open_ephemeral_session(&config, state).await?;
 
     let cancel_key = format!("multi-{}", session_id);
     let default_db = state.session_dbs.read().await.get(&session_id).cloned();
+    let deadline = server_timeout(
+        config.query_timeout_secs,
+        state.query_timeout_secs.load(std::sync::atomic::Ordering::Relaxed),
+    );
     // Cap at MAX_ROWS_PER_SERVER + 1: the driver stops fetching there, and the
     // caller's existing `rows.len() > MAX_ROWS_PER_SERVER` truncation logic
     // still distinguishes "truncated" from "exactly the cap".
     let exec = connection::execute_query(session_id, sql, &state.sessions, &state.kills, &state.ch_kills, &cancel_key, false,
         default_db.as_deref(), Some(MAX_ROWS_PER_SERVER + 1));
-    let result = match tokio::time::timeout(
-        std::time::Duration::from_secs(PER_SERVER_TIMEOUT_SECS), exec,
-    ).await {
+    let result = match tokio::time::timeout(deadline, exec).await {
         Ok(r) => r.map_err(Into::into),
         // Dropping the execute future does NOT stop the statement server-side
         // (the editor deadline in query.rs::race_query fires the kill for the
         // same reason) — the kill handle is still registered, and the
         // teardown below fires it before removing the registry entries.
-        Err(_) => Err(format!("timeout after {}s", PER_SERVER_TIMEOUT_SECS).into()),
+        Err(_) => Err(crate::apperror::AppError::new(
+            crate::apperror::ErrorCode::Timeout,
+            format!("timeout after {}s", deadline.as_secs()),
+        )),
     };
 
     // Tear down the ephemeral session and every registry it touched (and fire
@@ -328,4 +329,23 @@ pub async fn get_multi_run(
         execution_ms:    r.get(4),
         error:           r.get(5),
     }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn server_timeout_honors_per_conn_and_app_wide_and_stays_bounded() {
+        // Per-connection deadline wins when set and non-zero.
+        assert_eq!(server_timeout(Some(15), 60), Duration::from_secs(15));
+        assert_eq!(server_timeout(Some(450), 0), Duration::from_secs(450));
+        // Unset per-connection defers to app-wide setting.
+        assert_eq!(server_timeout(None, 45), Duration::from_secs(45));
+        // Unbounded (0 everywhere or explicit per-connection Some(0)) falls
+        // back to PER_SERVER_TIMEOUT_SECS so fleet runs remain bounded.
+        assert_eq!(server_timeout(None, 0), Duration::from_secs(PER_SERVER_TIMEOUT_SECS));
+        assert_eq!(server_timeout(Some(0), 60), Duration::from_secs(PER_SERVER_TIMEOUT_SECS));
+    }
 }

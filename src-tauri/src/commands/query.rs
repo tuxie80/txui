@@ -56,6 +56,34 @@ fn split_into_pages(mut rows: Vec<Row>, page_size: usize) -> Vec<Vec<Row>> {
     pages
 }
 
+/// Drain all rows (primary set = index 0, secondary sets = 1..) into pages
+/// while keeping every result set's metadata (`columns`, `warnings`,
+/// `truncated`, `execution_ms`, …) intact in place for `ResultStreamEvent::Header`.
+fn drain_result_for_stream(
+    result: &mut QueryResult,
+    page_size: usize,
+) -> (Vec<(usize, Vec<Row>)>, usize) {
+    let mut pages = Vec::new();
+    let first_rows = std::mem::take(&mut result.rows);
+    let mut total_rows = first_rows.len();
+    pages.extend(
+        split_into_pages(first_rows, page_size)
+            .into_iter()
+            .map(|page| (0usize, page)),
+    );
+    for (idx, set) in result.result_sets.iter_mut().enumerate() {
+        set.result_sets.clear();
+        let rows = std::mem::take(&mut set.rows);
+        total_rows += rows.len();
+        pages.extend(
+            split_into_pages(rows, page_size)
+                .into_iter()
+                .map(|page| (idx + 1, page)),
+        );
+    }
+    (pages, total_rows)
+}
+
 /// Ship a large result as Header + Page events and hand back the metadata
 /// (rows drained) as the invoke's return value.
 ///
@@ -73,19 +101,7 @@ async fn stream_result_pages(
     cancels:    &crate::state::CancelMap,
     cancel_key: &str,
 ) -> Result<QueryResult, crate::apperror::AppError> {
-    let mut pages = Vec::new();
-    let first_rows = std::mem::take(&mut result.rows);
-    for (set_index, rows) in std::iter::once(first_rows)
-        .chain(std::mem::take(&mut result.result_sets).into_iter().map(|mut set| {
-            set.result_sets = vec![];
-            std::mem::take(&mut set.rows)
-        }))
-        .enumerate()
-    {
-        pages.extend(split_into_pages(rows, STREAM_PAGE_ROWS)
-            .into_iter().map(|page| (set_index, page)));
-    }
-    let total_rows = pages.iter().map(|(_, page)| page.len()).sum();
+    let (pages, total_rows) = drain_result_for_stream(&mut result, STREAM_PAGE_ROWS);
     if on_event.send(ResultStreamEvent::Header { result: result.clone(), total_rows }).is_err() {
         return Ok(result);
     }
@@ -161,11 +177,21 @@ pub async fn execute_query(
     // Choosing a guard per call site is how every Redis write slipped past.
     state.guard_statement(&session_id, &sql).await?;
 
+    // Prefer the authoritative session engine captured at open time so dialect
+    // routing cannot be spoofed by a mismatched frontend argument.
+    let effective_engine = state
+        .session_meta
+        .read()
+        .await
+        .get(&session_id)
+        .map(|g| g.engine.wire_name().to_string())
+        .unwrap_or(engine);
+
     // MySQL server warnings are opt-in (extra SHOW WARNINGS roundtrip) and
     // skipped for read-family statements — reads rarely warn, and SHOW/EXPLAIN
     // output must never be disturbed.
     let fetch_warnings = include_warnings.unwrap_or(false)
-        && engine == "mysql"
+        && effective_engine == "mysql"
         && !crate::sqlguard::is_read_family(&sql);
 
     // Register a cancellation channel for this query
@@ -176,22 +202,22 @@ pub async fn execute_query(
     // multi-statement text on ONE connection, so USE applies to the query.
     let default_db = state.session_dbs.read().await.get(&session_id).cloned();
     let effective_sql = match default_db.as_deref() {
-        Some(db) if engine == "mysql" =>
+        Some(db) if effective_engine == "mysql" =>
             format!("USE `{}`;\n{}", db.replace('`', "``"), sql),
-        Some(db) if engine == "postgres" =>
+        Some(db) if effective_engine == "postgres" =>
             format!("SET search_path TO \"{}\";\n{}", db.replace('"', "\"\""), sql),
         // ClickHouse has no `USE` over HTTP — the database rides along as a
         // request parameter instead, applied down in execute_query.
         _ => sql.clone(),
     };
-    let ch_db = if engine == "clickhouse" { default_db.as_deref() } else { None };
+    let ch_db = if effective_engine == "clickhouse" { default_db.as_deref() } else { None };
 
     // ClickHouse live progress: while the query runs, poll `system.processes`
     // for its read counters and emit them to the tab that started it. CH-only;
     // every other engine leaves `progress_stop` as `None` and this is inert.
     // Stopped via a oneshot once the query returns (below) — the poller also
     // self-terminates when the query id leaves `ch_kills`.
-    let progress_stop = if engine == "clickhouse" {
+    let progress_stop = if effective_engine == "clickhouse" {
         Some(spawn_ch_progress(
             app.clone(), state.sessions.clone(), state.ch_kills.clone(),
             session_id, tab_id, cancel_key.clone(),
@@ -207,23 +233,29 @@ pub async fn execute_query(
     // The pinned connection also needs no IAM re-mint retry: token expiry only
     // bites a NEW dial, and a pinned connection was dialled long ago.
     let tx_conn = state.tx_conns.read().await.get(&session_id).cloned();
-    let result = if let Some(txc) = tx_conn {
-        drop(rx);
+    let mut tx_result: Option<Result<QueryResult, crate::apperror::AppError>> = None;
+    if let Some(txc) = tx_conn {
         let mut guard = txc.lock().await;
-        match &mut *guard {
-            crate::state::TxConn::My(conn) => {
-                let mut r: Result<QueryResult, crate::apperror::AppError> =
-                    crate::db::mysql::execute_capped(&mut **conn, &effective_sql, row_cap).await.map_err(Into::into);
-                if fetch_warnings {
-                    if let Ok(res) = r.as_mut() {
-                        res.warnings = crate::db::mysql::fetch_warnings(&mut **conn).await;
+        if let Some(tx) = guard.as_mut() {
+            tx_result = Some(match tx {
+                crate::state::TxConn::My(conn) => {
+                    let mut r: Result<QueryResult, crate::apperror::AppError> =
+                        crate::db::mysql::execute_capped(&mut **conn, &effective_sql, row_cap).await.map_err(Into::into);
+                    if fetch_warnings {
+                        if let Ok(res) = r.as_mut() {
+                            res.warnings = crate::db::mysql::fetch_warnings(&mut **conn).await;
+                        }
                     }
+                    r
                 }
-                r
-            }
-            crate::state::TxConn::Pg(conn) =>
-                crate::db::postgres::execute_capped(&mut **conn, &effective_sql, row_cap).await.map_err(Into::into),
+                crate::state::TxConn::Pg(conn) =>
+                    crate::db::postgres::execute_capped(&mut **conn, &effective_sql, row_cap).await.map_err(Into::into),
+            });
         }
+    }
+    let result = if let Some(r) = tx_result {
+        drop(rx);
+        r
     } else {
         let deadline = state.query_deadline(&session_id).await;
         let first = race_query(session_id, &effective_sql, &state.sessions, &state.kills, &state.ch_kills,
@@ -238,7 +270,7 @@ pub async fn execute_query(
             // fresh token and rebuild the pool", then retry the statement
             // ONCE. A non-IAM session, or a failed re-mint, returns the
             // ORIGINAL error untouched.
-            Err(e) if connection::is_iam_auth_failure(&engine, e.db_code.as_deref()) => {
+            Err(e) if connection::is_iam_auth_failure(&effective_engine, e.db_code.as_deref()) => {
                 match connection::remint_iam_session(
                     session_id, &state.sessions, &state.tunnels, &state.configs, &state.session_starts,
                 ).await {
@@ -290,6 +322,7 @@ pub async fn execute_query(
     // Clean up cancel token + kill handle (may already be gone if cancelled)
     state.cancels.write().await.remove(&cancel_key);
     state.kills.write().await.remove(&cancel_key);
+    state.ch_kills.write().await.remove(&cancel_key);
 
     // Record in history regardless of success/failure (skip cancelled)
     // Cancelled statements are not history: the user stopped them on purpose.
@@ -310,7 +343,7 @@ pub async fn execute_query(
             let _ = history::insert(
                 &store,
                 &connection_id,
-                &engine,
+                &effective_engine,
                 &sql,
                 exec_ms,
                 rows,
@@ -541,17 +574,11 @@ async fn begin_transaction_on(
     session_id: Uuid,
     state: &AppState,
 ) -> Result<(), crate::apperror::AppError> {
-    // The check and the insert are ONE critical section. Two concurrent
-    // begins that both passed a bare contains_key would both run BEGIN, and
-    // the second insert would overwrite the first TxConn — silently returning
-    // the overwritten connection to the pool with an OPEN TRANSACTION (and,
-    // for MySQL, autocommit=0) on it, poisoning the next acquirer. Holding
-    // the write lock across the acquire + BEGIN makes the second begin fail
-    // the contains_key instead. The hold is one short round trip, and nothing
-    // acquires a pool connection while holding this lock, so there is no
-    // lock-order issue.
-    let mut tx_conns = state.tx_conns.write().await;
-    if tx_conns.contains_key(&session_id) {
+    // Fast-path check under a short read lock — never hold the global map
+    // lock across pool acquisition or network I/O (which would stall every
+    // other session's queries). If two concurrent begins race, the loser rolls
+    // back and closes its extra connection outside the map lock.
+    if state.tx_conns.read().await.contains_key(&session_id) {
         return Err("A transaction is already open on this session.".into());
     }
     let session = crate::db::connection::get_session_pub(session_id, &state.sessions)
@@ -604,8 +631,32 @@ async fn begin_transaction_on(
         }
         _ => return Err("transactions are only supported for MySQL, PostgreSQL and SQL Server".into()),
     };
-    tx_conns.insert(session_id, std::sync::Arc::new(tokio::sync::Mutex::new(txc)));
-    Ok(())
+
+    {
+        let mut tx_conns = state.tx_conns.write().await;
+        if !tx_conns.contains_key(&session_id) {
+            tx_conns.insert(
+                session_id,
+                std::sync::Arc::new(tokio::sync::Mutex::new(Some(txc))),
+            );
+            return Ok(());
+        }
+    }
+
+    // A concurrent begin_transaction beat us: roll back and close the extra
+    // connection so it can never return to the pool with an open transaction
+    // or autocommit = 0.
+    match txc {
+        crate::state::TxConn::My(mut conn) => {
+            let _ = crate::db::mysql::execute(&mut *conn, "ROLLBACK").await;
+            let _ = conn.close().await;
+        }
+        crate::state::TxConn::Pg(mut conn) => {
+            let _ = crate::db::postgres::execute(&mut *conn, "ROLLBACK").await;
+            let _ = conn.close().await;
+        }
+    }
+    Err("A transaction is already open on this session.".into())
 }
 
 async fn end_transaction(
@@ -628,45 +679,36 @@ async fn end_transaction(
     let Some(txc) = state.tx_conns.write().await.remove(&session_id) else {
         return Err("No open transaction on this session.".into());
     };
-    let (verb_res, must_close) = {
-        let mut guard = txc.lock().await;
-        match &mut *guard {
-            crate::state::TxConn::My(conn) => {
-                let r = crate::db::mysql::execute(&mut **conn, verb).await.map(|_| ());
-                // Pooled MySQL connections must always return with `autocommit = 1`.
-                // Reset only after `verb` succeeded: flipping autocommit 0 → 1 in
-                // MySQL implicitly commits an open transaction, so if COMMIT/ROLLBACK
-                // or the reset itself failed, detach/close the connection instead.
-                let reset_ok = if r.is_ok() {
-                    crate::db::mysql::execute(&mut **conn, "SET SESSION autocommit = 1").await.is_ok()
-                } else {
-                    false
-                };
-                (r, !reset_ok)
-            }
-            crate::state::TxConn::Pg(conn) => {
-                let r = crate::db::postgres::execute(&mut **conn, verb).await.map(|_| ());
-                let failed = r.is_err();
-                (r, failed)
-            }
+    let mut guard = txc.lock().await;
+    let Some(mut conn_enum) = guard.take() else {
+        return Err("No open transaction on this session.".into());
+    };
+    drop(guard);
+
+    let (verb_res, must_close) = match &mut conn_enum {
+        crate::state::TxConn::My(conn) => {
+            let r = crate::db::mysql::execute(&mut **conn, verb).await.map(|_| ());
+            // Pooled MySQL connections must always return with `autocommit = 1`.
+            // Reset only after `verb` succeeded: flipping autocommit 0 → 1 in
+            // MySQL implicitly commits an open transaction, so if COMMIT/ROLLBACK
+            // or the reset itself failed, detach/close the connection instead.
+            let reset_ok = if r.is_ok() {
+                crate::db::mysql::execute(&mut **conn, "SET SESSION autocommit = 1").await.is_ok()
+            } else {
+                false
+            };
+            (r, !reset_ok)
+        }
+        crate::state::TxConn::Pg(conn) => {
+            let r = crate::db::postgres::execute(&mut **conn, verb).await.map(|_| ());
+            let failed = r.is_err();
+            (r, failed)
         }
     };
     if must_close {
-        let mut txc_opt = Some(txc);
-        for _ in 0..4 {
-            match std::sync::Arc::try_unwrap(txc_opt.take().unwrap()) {
-                Ok(mutex) => {
-                    match mutex.into_inner() {
-                        crate::state::TxConn::My(conn) => { let _ = conn.close().await; }
-                        crate::state::TxConn::Pg(conn) => { let _ = conn.close().await; }
-                    }
-                    break;
-                }
-                Err(arc) => {
-                    txc_opt = Some(arc);
-                    tokio::task::yield_now().await;
-                }
-            }
+        match conn_enum {
+            crate::state::TxConn::My(conn) => { let _ = conn.close().await; }
+            crate::state::TxConn::Pg(conn) => { let _ = conn.close().await; }
         }
     }
     verb_res.map_err(crate::apperror::AppError::from)
@@ -730,7 +772,10 @@ async fn tx_exec_on(
         return Err("No pinned connection on this session.".into());
     };
     let mut guard = txc.lock().await;
-    match &mut *guard {
+    let Some(tx) = guard.as_mut() else {
+        return Err("No pinned connection on this session.".into());
+    };
+    match tx {
         crate::state::TxConn::My(conn) =>
             crate::db::mysql::execute(&mut **conn, sql).await.map(|_| ()),
         crate::state::TxConn::Pg(conn) =>
@@ -761,22 +806,27 @@ pub struct TxStatus {
 #[tauri::command]
 pub async fn tx_status(session_id: Uuid, state: State<'_, AppState>) -> Result<TxStatus, crate::apperror::AppError> {
     let tx_conn = state.tx_conns.read().await.get(&session_id).cloned();
-    let held = tx_conn.is_some();
 
     // Read it on the PINNED connection when there is one. Asking the pool
     // instead would report some other connection's setting, which is the exact
     // confusion this readout exists to prevent.
-    let server_autocommit = if let Some(txc) = tx_conn {
+    let mut held = false;
+    let mut server_autocommit = None;
+    if let Some(txc) = tx_conn {
         let mut guard = txc.lock().await;
-        match &mut *guard {
-            crate::state::TxConn::My(conn) =>
-                read_autocommit(crate::db::mysql::execute(&mut **conn, "SELECT @@autocommit").await.ok()),
-            crate::state::TxConn::Pg(_) => None,
+        if let Some(tx) = guard.as_mut() {
+            held = true;
+            server_autocommit = match tx {
+                crate::state::TxConn::My(conn) =>
+                    read_autocommit(crate::db::mysql::execute(&mut **conn, "SELECT @@autocommit").await.ok()),
+                crate::state::TxConn::Pg(_) => None,
+            };
         }
-    } else {
+    }
+    if !held {
         let session = crate::db::connection::get_session_pub(session_id, &state.sessions)
             .await?;
-        match session.as_ref() {
+        server_autocommit = match session.as_ref() {
             crate::db::types::LiveSession::Mysql(pool) =>
                 read_autocommit(crate::db::mysql::execute(pool, "SELECT @@autocommit").await.ok()),
             // SQL Server: bit 2 of @@OPTIONS is IMPLICIT_TRANSACTIONS, so
@@ -784,8 +834,8 @@ pub async fn tx_status(session_id: Uuid, state: State<'_, AppState>) -> Result<T
             crate::db::types::LiveSession::SqlServer(s) =>
                 crate::db::sqlserver::autocommit(s).await.ok(),
             _ => None,
-        }
-    };
+        };
+    }
 
     // SQL Server holds no `tx_conns` entry — its transaction lives on the
     // session's own connection — so `held` comes from @@TRANCOUNT. Asking the
@@ -844,10 +894,11 @@ pub async fn set_session_db(
                     }
                 }
                 crate::db::types::LiveSession::Clickhouse(ch) => {
-                    let found = crate::db::clickhouse::execute(ch, &format!(
-                        "SELECT 1 FROM system.databases WHERE name = '{}'",
-                        db.replace('\'', "\\'"),
-                    )).await?;
+                    let found = crate::db::clickhouse::execute_with_params(
+                        ch,
+                        "SELECT 1 FROM system.databases WHERE name = {db:String}",
+                        &[("db".to_string(), "String".to_string(), db.clone())],
+                    ).await?;
                     if found.rows.is_empty() {
                         return Err(format!("database `{}` does not exist", db).into());
                     }
@@ -886,6 +937,15 @@ pub async fn panel_query(
     token: String,
     state: State<'_, AppState>,
 ) -> Result<QueryResult, crate::apperror::AppError> {
+    panel_query_on(session_id, sql, token, &state).await
+}
+
+async fn panel_query_on(
+    session_id: Uuid,
+    sql: String,
+    token: String,
+    state: &AppState,
+) -> Result<QueryResult, crate::apperror::AppError> {
     let cancel_key = format!("panel-{}-{}", session_id, token);
 
     // Engine-aware: SQL goes through sqlguard, Redis through redisguard.
@@ -904,14 +964,12 @@ pub async fn panel_query(
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     state.cancels.write().await.insert(cancel_key.clone(), tx);
 
+    let deadline = state.query_deadline(&session_id).await;
     let panel_db = state.session_dbs.read().await.get(&session_id).cloned();
-    let result = tokio::select! {
-        r = connection::execute_query(session_id, &sql, &state.sessions, &state.kills, &state.ch_kills, &cancel_key, false,
-            panel_db.as_deref(), Some(DEFAULT_MAX_ROWS)) => {
-            r.map_err(crate::apperror::AppError::from)
-        }
-        Ok(()) = rx => Err(crate::apperror::AppError::cancelled()),
-    };
+    let result = race_query(
+        session_id, &sql, &state.sessions, &state.kills, &state.ch_kills, &cancel_key,
+        false, panel_db.as_deref(), rx, deadline, Some(DEFAULT_MAX_ROWS),
+    ).await;
 
     state.cancels.write().await.remove(&cancel_key);
     state.kills.write().await.remove(&cancel_key);
@@ -1423,6 +1481,34 @@ mod cancel_and_guard_tests {
             .expect_err("prod session must reject destructive DDL in tx_exec");
         assert_eq!(ddl_err.code, crate::apperror::ErrorCode::GuardRefused);
     }
+
+    #[tokio::test]
+    async fn panel_query_enforces_configured_query_deadline() {
+        let history = crate::history::open_in_memory().await.expect("in-memory history");
+        let state = AppState::new(history, std::env::temp_dir(), Default::default());
+        let duck = Arc::new(crate::db::duckdb::open_memory_sync(false).expect("duckdb memory"));
+        let sid = Uuid::new_v4();
+        let mut cfg = ConnectionConfig::new(Engine::Duckdb, "slow-panel");
+        cfg.query_timeout_secs = Some(1);
+        state.sessions.write().await.insert(sid, Arc::new(LiveSession::Duckdb(duck)));
+        state.session_meta.write().await.insert(sid, crate::state::SessionGuard::from_config(&cfg));
+
+        let err = panel_query_on(
+            sid,
+            "SELECT count(*) FROM range(100000000) a, range(100000000) b WHERE a.range = b.range".into(),
+            "deadline-test".into(),
+            &state,
+        )
+        .await
+        .expect_err("panel_query must abort once the configured query deadline expires");
+        assert_eq!(err.code, crate::apperror::ErrorCode::Timeout);
+        assert!(state.cancels.read().await.is_empty(), "cancel token must be cleaned up");
+        // The deadline path fires DuckDB's interrupt, so the session remains usable.
+        let ok = panel_query_on(sid, "SELECT 7 AS n".into(), "after-timeout".into(), &state)
+            .await
+            .expect("session survives deadline interrupt");
+        assert_eq!(ok.rows[0][0], serde_json::json!(7));
+    }
 }
 
 #[cfg(test)]
@@ -1469,6 +1555,64 @@ mod stream_tests {
         assert_eq!(pages.len(), 2);
         assert!(pages.iter().all(|p| p.len() == STREAM_PAGE_ROWS));
         assert!(split_into_pages(vec![], STREAM_PAGE_ROWS).is_empty());
+    }
+
+    #[test]
+    fn stream_header_preserves_secondary_result_set_metadata() {
+        use crate::db::types::ColumnInfo;
+        let secondary = QueryResult {
+            result_sets: vec![],
+            columns: vec![
+                ColumnInfo { name: "x".into(), type_name: "INT".into(), nullable: false },
+                ColumnInfo { name: "y".into(), type_name: "TEXT".into(), nullable: true },
+            ],
+            rows: vec![
+                vec![serde_json::json!(10), serde_json::json!("a")],
+                vec![serde_json::json!(20), serde_json::json!("b")],
+            ],
+            rows_affected: None,
+            execution_ms: 4,
+            fetch_ms: 2,
+            warnings: vec!["Warning [1] secondary".into()],
+            truncated: true,
+            geo_bbox: None,
+        };
+        let mut result = QueryResult {
+            result_sets: vec![secondary],
+            columns: vec![ColumnInfo { name: "id".into(), type_name: "INT".into(), nullable: false }],
+            rows: rows(3),
+            rows_affected: None,
+            execution_ms: 4,
+            fetch_ms: 2,
+            warnings: vec![],
+            truncated: false,
+            geo_bbox: None,
+        };
+
+        let (pages, total_rows) = drain_result_for_stream(&mut result, 2);
+        assert_eq!(total_rows, 5);
+        assert!(result.rows.is_empty());
+        assert_eq!(result.result_sets.len(), 1, "secondary set metadata must survive in Header");
+        let meta = &result.result_sets[0];
+        assert!(meta.rows.is_empty(), "secondary set rows must be drained");
+        assert_eq!(meta.columns.len(), 2);
+        assert_eq!(meta.columns[0].name, "x");
+        assert_eq!(meta.columns[1].name, "y");
+        assert_eq!(meta.warnings, vec!["Warning [1] secondary"]);
+        assert!(meta.truncated);
+
+        // Pages carry set 0 first (2 + 1 rows), then set 1 (2 rows).
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].0, 0);
+        assert_eq!(pages[0].1.len(), 2);
+        assert_eq!(pages[1].0, 0);
+        assert_eq!(pages[1].1.len(), 1);
+        assert_eq!(pages[2].0, 1);
+        assert_eq!(pages[2].1.len(), 2);
+        let header = ResultStreamEvent::Header { result, total_rows };
+        let wire = serde_json::to_value(&header).unwrap();
+        assert_eq!(wire["result"]["result_sets"][0]["columns"][0]["name"], "x");
+        assert_eq!(wire["result"]["result_sets"][0]["truncated"], true);
     }
 }
 
@@ -1520,11 +1664,15 @@ mod ipc_arg_tests {
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("mock webview");
+        #[cfg(windows)]
+        let origin = "http://tauri.localhost";
+        #[cfg(not(windows))]
+        let origin = "tauri://localhost";
         tauri::test::get_ipc_response(&webview, tauri::webview::InvokeRequest {
             cmd:        "execute_query_args_probe".into(),
             callback:   tauri::ipc::CallbackFn(0),
             error:      tauri::ipc::CallbackFn(1),
-            url:        "tauri://localhost".parse().unwrap(),
+            url:        origin.parse().unwrap(),
             body:       tauri::ipc::InvokeBody::Json(body),
             headers:    Default::default(),
             invoke_key: tauri::test::INVOKE_KEY.to_string(),

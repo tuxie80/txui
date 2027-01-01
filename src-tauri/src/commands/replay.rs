@@ -38,6 +38,11 @@ struct IngestProgress {
     total: usize,
 }
 
+/// Maximum number of recordings held warm in `AppState.replay_cache` at once.
+/// Each recording can keep a SQLite pool + multi-megabyte columnar arrays
+/// resident, so opening many files evicts the oldest entries first.
+const MAX_REPLAY_CACHES: usize = 8;
+
 /// Drop every cached generation under `prefix` (a `path|` key prefix) except
 /// `keep`, returning how many were evicted.
 ///
@@ -57,13 +62,56 @@ fn sweep_stale_generations<V>(map: &mut HashMap<String, V>, prefix: &str, keep: 
     n
 }
 
+/// Evict the oldest entries (by `timestamp_of`) until `map.len() < cap` (so an
+/// upcoming insert keeps the cache within `cap`).
+fn evict_oldest_to_fit<V, T: Ord, F: Fn(&V) -> T>(
+    map: &mut HashMap<String, V>,
+    cap: usize,
+    timestamp_of: F,
+) {
+    let cap = cap.max(1);
+    while map.len() >= cap {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, v)| timestamp_of(v))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => { map.remove(&k); }
+            None => break,
+        }
+    }
+}
+
+/// Remove every entry matching `exact_key` or starting with `prefix`, returning
+/// the preferred removed value (exact match first, else any matched entry).
+fn remove_all_matching<V>(
+    map: &mut HashMap<String, V>,
+    exact_key: Option<&str>,
+    prefix: &str,
+) -> Option<V> {
+    let mut primary = exact_key.and_then(|k| map.remove(k));
+    let matches: Vec<String> = map
+        .keys()
+        .filter(|k| k.starts_with(prefix))
+        .cloned()
+        .collect();
+    for k in matches {
+        if let Some(v) = map.remove(&k) {
+            if primary.is_none() {
+                primary = Some(v);
+            }
+        }
+    }
+    primary
+}
+
 /// Fetch a cached recording, or **open it lightly** (metadata + timestamp axis
 /// + a small sample — no full decode) and cache it. Cheap and fast: the heavy
 ///   columnar series are built later, lazily, by `replay_series`. The cache key
 ///   includes size+mtime, so a grown recording is transparently re-opened.
 async fn get_or_open(path: &str, state: &AppState) -> Result<Arc<ReplayCache>, AppError> {
     let p = PathBuf::from(path);
-    let key = replay::cache_key(&p)?;
+    let key = replay::cache_key_async(&p).await?;
 
     if let Some(hit) = state.replay_cache.read().await.get(&key).cloned() {
         return Ok(hit);
@@ -74,6 +122,9 @@ async fn get_or_open(path: &str, state: &AppState) -> Result<Arc<ReplayCache>, A
     // generations of THIS path are dead weight — sweep them (replay_evict's
     // prefix logic, applied on insert instead of only on explicit evict).
     sweep_stale_generations(&mut map, &format!("{}|", p.display()), &key);
+    if !map.contains_key(&key) {
+        evict_oldest_to_fit(&mut map, MAX_REPLAY_CACHES, |c| c.opened_at);
+    }
     map.insert(key, cache.clone());
     Ok(cache)
 }
@@ -127,7 +178,7 @@ pub async fn replay_series(
     let (from, to) = if from <= to { (from.max(lo), to.min(hi)) } else { (lo, hi) };
     let mut slice = cache.slice(&built, from, to, &metrics, max_points);
     if !already_built {
-        slice.build_secs = *cache.build_secs.lock().unwrap();
+        slice.build_secs = *cache.build_secs.lock().unwrap_or_else(|e| e.into_inner());
     }
     Ok(slice)
 }
@@ -210,17 +261,11 @@ pub struct EvictInfo {
 #[tauri::command]
 pub async fn replay_evict(path: String, state: State<'_, AppState>) -> Result<EvictInfo, AppError> {
     let p = PathBuf::from(&path);
+    let exact_key = replay::cache_key_async(&p).await.ok();
+    let prefix = format!("{}|", p.display());
     let removed = {
         let mut map = state.replay_cache.write().await;
-        match replay::cache_key(&p) {
-            Ok(key) => map.remove(&key),
-            Err(_) => {
-                // File gone: sweep any entry whose key starts with the path.
-                let prefix = format!("{}|", p.display());
-                let ks: Vec<String> = map.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
-                ks.into_iter().find_map(|k| map.remove(&k))
-            }
-        }
+        remove_all_matching(&mut map, exact_key.as_deref(), &prefix)
     };
     match removed {
         Some(cache) => {
@@ -258,5 +303,33 @@ mod tests {
         assert!(map.contains_key("/r/a.db.bak|100|1"),
             "the '|' terminator keeps a path-prefix sibling safe");
         assert!(map.contains_key("/r/b.db|100|1"), "other recordings are untouched");
+    }
+
+    #[test]
+    fn evict_oldest_to_fit_caps_cache_size() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("k1".to_string(), 10u64);
+        map.insert("k2".to_string(), 20u64);
+        map.insert("k3".to_string(), 30u64);
+
+        super::evict_oldest_to_fit(&mut map, 3, |v| *v);
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("k1"), "oldest entry must be evicted");
+        assert!(map.contains_key("k2"));
+        assert!(map.contains_key("k3"));
+    }
+
+    #[test]
+    fn remove_all_matching_removes_every_generation_for_a_path() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("/r/a.db|100|1".to_string(), 1usize);
+        map.insert("/r/a.db|200|2".to_string(), 2usize);
+        map.insert("/r/a.db|300|3".to_string(), 3usize);
+        map.insert("/r/a.db.bak|100|1".to_string(), 99usize);
+
+        let removed = super::remove_all_matching(&mut map, None, "/r/a.db|");
+        assert!(removed.is_some());
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("/r/a.db.bak|100|1"));
     }
 }

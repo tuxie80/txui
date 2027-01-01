@@ -93,6 +93,11 @@ pub(crate) fn ssh_secret_pin_matches(saved: &ConnectionConfig, candidate: &Conne
         && normalize_pin_host(saved.ssh_host.as_deref()) == normalize_pin_host(candidate.ssh_host.as_deref())
         && saved.ssh_port.unwrap_or(22) == candidate.ssh_port.unwrap_or(22)
         && saved.ssh_user.as_deref().unwrap_or("") == candidate.ssh_user.as_deref().unwrap_or("")
+        && saved.ssh_jump.as_deref().unwrap_or("").trim()
+            == candidate.ssh_jump.as_deref().unwrap_or("").trim()
+        && saved.ssh_key_path.as_deref().unwrap_or("").trim()
+            == candidate.ssh_key_path.as_deref().unwrap_or("").trim()
+        && !(!saved.ssh_accept_new_host && candidate.ssh_accept_new_host)
 }
 
 pub(crate) fn db_secret_pin_matches(saved: &ConnectionConfig, candidate: &ConnectionConfig) -> bool {
@@ -101,6 +106,20 @@ pub(crate) fn db_secret_pin_matches(saved: &ConnectionConfig, candidate: &Connec
     }
     if ssl_mode_downgraded(&saved.ssl_mode, &candidate.ssl_mode)
         || (!saved.trust_server_cert && candidate.trust_server_cert)
+        || (!saved.enable_cleartext_plugin && candidate.enable_cleartext_plugin)
+    {
+        return false;
+    }
+    if saved.ssl_ca_path.as_deref().unwrap_or("").trim()
+        != candidate.ssl_ca_path.as_deref().unwrap_or("").trim()
+    {
+        return false;
+    }
+    if saved.extra_params != candidate.extra_params {
+        return false;
+    }
+    if saved.init_sql.as_deref().unwrap_or("").trim()
+        != candidate.init_sql.as_deref().unwrap_or("").trim()
     {
         return false;
     }
@@ -163,8 +182,9 @@ pub(crate) fn resolve_test_ssh_password(
     )
 }
 
-/// Diagnostic for the connect-failure log — reports store state without
-/// leaking plaintext in release builds.
+/// Diagnostic for the connect-failure log — reports whether a password was
+/// supplied without leaking plaintext, exact byte length, or boundary bytes
+/// into session logs or `audit_log`.
 fn password_diag(config: &ConnectionConfig, data_dir: &std::path::Path) -> String {
     if config.password_exec.as_deref().is_some_and(|c| !c.trim().is_empty()) {
         // The password came from the connection's password command (W5.1), not
@@ -173,21 +193,23 @@ fn password_diag(config: &ConnectionConfig, data_dir: &std::path::Path) -> Strin
         return "[password minted by the connection's password command — run it yourself and check what it prints]".into();
     }
     let key = config.keychain_key();
-    match crate::secretstore::get(data_dir, &key) {
-        None => format!("[no stored password for '{}' → EMPTY sent. Edit the connection, type the password, Save.]", key),
+    match crate::secretstore::get(data_dir, &key).map(zeroize::Zeroizing::new) {
+        None => format!(
+            "[password empty (no stored password for '{}') — edit the connection, type the password, Save.]",
+            key
+        ),
+        Some(pw) if pw.is_empty() => format!(
+            "[password empty for '{}' — edit the connection, type the password, Save.]",
+            key
+        ),
         Some(pw) => {
-            let ws = if pw.trim().len() != pw.len() { " ⚠ leading/trailing whitespace" } else { "" };
-            #[cfg(debug_assertions)]
-            { // A fingerprint, not the password: the first/last bytes catch
-              // stray whitespace and encoding surprises (the diagnostic's
-              // whole purpose) without spilling the secret into the session
-              // log and audit trail, where it would persist and get pasted
-              // into tickets.
-              let b = pw.as_bytes();
-              let fp = format!("{:02x}…{:02x}", b.first().unwrap_or(&0), b.last().unwrap_or(&0));
-              format!("[stored password: {} bytes, ends {}{} — server rejected it]", pw.len(), fp, ws)}
-            #[cfg(not(debug_assertions))]
-            format!("[stored password is {} bytes{} — server rejected it: wrong for this account]", pw.len(), ws)
+            let has_ws = pw.trim().len() != pw.len();
+            drop(pw);
+            if has_ws {
+                "[password present (has leading/trailing whitespace) — server rejected it]".into()
+            } else {
+                "[password present — server rejected it: wrong for this account]".into()
+            }
         }
     }
 }
@@ -628,6 +650,12 @@ async fn open_session_stages(
         }
     };
 
+    // Capture the write guard + prod hard limits immediately after the session
+    // lands so no watcher or caller can observe the session id without guard
+    // metadata in place.
+    state.session_meta.write().await
+        .insert(session_id, crate::state::SessionGuard::from_config(config));
+
     // Store tunnel (Drop impl will kill ssh when removed) and start its
     // liveness watch (W4.5) — from here on, the ssh child dying under a live
     // session is an event, not the next query's surprise error.
@@ -635,11 +663,6 @@ async fn open_session_stages(
         spawn_tunnel_watch(state, session_id, config.id, &t);
         state.tunnels.write().await.insert(session_id, t);
     }
-
-    // Capture the write guard + prod hard limits from the config so the
-    // backend can enforce them regardless of the frontend.
-    state.session_meta.write().await
-        .insert(session_id, crate::state::SessionGuard::from_config(config));
 
     // Lifecycle audit: the 'connect' row, plus the start record the matching
     // 'disconnect' (close_connection / close_all) reads its duration from.
@@ -1090,6 +1113,10 @@ pub async fn export_connections(
         Some(ids) => ids.iter().filter_map(|id| configs.get(id).cloned()).collect(),
         None      => configs.values().cloned().collect(),
     };
+    for c in &mut list {
+        c.password_exec = None;
+        c.password_exec_ttl_secs = None;
+    }
     list.sort_by(|a, b| a.name.cmp(&b.name));
     let envelope = ConnectionsEnvelope {
         format:  EXPORT_FORMAT.to_string(),
@@ -1156,6 +1183,10 @@ pub(crate) async fn export_connections_encrypted_body(
         Some(ids) => ids.iter().filter_map(|id| configs.get(id).cloned()).collect(),
         None      => configs.values().cloned().collect(),
     };
+    for c in &mut list {
+        c.password_exec = None;
+        c.password_exec_ttl_secs = None;
+    }
     list.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut secrets = std::collections::BTreeMap::new();
@@ -1900,6 +1931,98 @@ mod tests {
             .await.unwrap_err();
         assert!(err.message.contains("wrong passphrase"), "{}", err.message);
         assert_eq!(state.configs.read().await.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_pin_checks_reject_ssh_and_db_tampering() {
+        let mut saved = ConnectionConfig::new(Engine::Mysql, "prod");
+        saved.host = Some("db.internal".into());
+        saved.port = Some(3306);
+        saved.user = Some("app".into());
+        saved.ssl_mode = crate::db::types::SslMode::VerifyCa;
+        saved.ssl_ca_path = Some("/etc/ssl/ca.pem".into());
+        saved.use_ssh = true;
+        saved.ssh_host = Some("bastion.internal".into());
+        saved.ssh_port = Some(22);
+        saved.ssh_user = Some("ops".into());
+        saved.ssh_jump = Some("jump@edge.internal".into());
+        saved.ssh_key_path = Some("/home/ops/.ssh/id_ed25519".into());
+        saved.ssh_accept_new_host = false;
+        saved.enable_cleartext_plugin = false;
+
+        assert!(ssh_secret_pin_matches(&saved, &saved));
+        assert!(db_secret_pin_matches(&saved, &saved));
+
+        // SSH pin: changing ssh_jump, ssh_key_path, or upgrading ssh_accept_new_host fails.
+        let mut diff_jump = saved.clone();
+        diff_jump.ssh_jump = Some("evil@attacker.example".into());
+        assert!(!ssh_secret_pin_matches(&saved, &diff_jump));
+        assert!(!db_secret_pin_matches(&saved, &diff_jump));
+
+        let mut diff_key = saved.clone();
+        diff_key.ssh_key_path = Some("/tmp/other_key".into());
+        assert!(!ssh_secret_pin_matches(&saved, &diff_key));
+
+        let mut accept_new = saved.clone();
+        accept_new.ssh_accept_new_host = true;
+        assert!(!ssh_secret_pin_matches(&saved, &accept_new));
+        assert!(!db_secret_pin_matches(&saved, &accept_new));
+
+        // DB pin: changing ssl_ca_path, extra_params, init_sql, or enabling cleartext plugin fails.
+        let mut diff_ca = saved.clone();
+        diff_ca.ssl_ca_path = Some("/tmp/rogue-ca.pem".into());
+        assert!(!db_secret_pin_matches(&saved, &diff_ca));
+
+        let mut diff_params = saved.clone();
+        diff_params.extra_params.insert("transaction_read_only".into(), "0".into());
+        assert!(!db_secret_pin_matches(&saved, &diff_params));
+
+        let mut diff_init = saved.clone();
+        diff_init.init_sql = Some("SELECT 1".into());
+        assert!(!db_secret_pin_matches(&saved, &diff_init));
+
+        let mut cleartext = saved.clone();
+        cleartext.enable_cleartext_plugin = true;
+        assert!(!db_secret_pin_matches(&saved, &cleartext));
+    }
+
+    #[test]
+    fn password_diag_never_leaks_length_or_boundary_bytes() {
+        let dir = unique_dir("pwdiag");
+        let mut cfg = ConnectionConfig::new(Engine::Postgres, "prod");
+
+        // No stored password -> reports empty without leaking anything.
+        let empty = password_diag(&cfg, &dir);
+        assert!(empty.contains("password empty"), "{empty}");
+
+        // Stored password -> reports presence only (no length, no hex boundary bytes, no plaintext).
+        let secret = "Hunter2SecretPassword!"; // len = 22, first byte 0x48, last byte 0x21
+        crate::secretstore::set(&dir, &cfg.keychain_key(), secret).unwrap();
+        let present = password_diag(&cfg, &dir);
+        assert!(present.contains("password present"), "{present}");
+        assert!(!present.contains(secret), "{present}");
+        assert!(!present.contains("22"), "{present}");
+        assert!(!present.contains("bytes"), "{present}");
+        assert!(!present.contains("48"), "{present}");
+        assert!(!present.contains("21"), "{present}");
+
+        // Leading/trailing whitespace is flagged without leaking length or byte fingerprints.
+        crate::secretstore::set(&dir, &cfg.keychain_key(), " padded ").unwrap();
+        let ws = password_diag(&cfg, &dir);
+        assert!(ws.contains("password present"), "{ws}");
+        assert!(ws.contains("leading/trailing whitespace"), "{ws}");
+        assert!(!ws.contains("padded"), "{ws}");
+        assert!(!ws.contains('8'), "{ws}");
+        assert!(!ws.contains("20"), "{ws}");
+        assert!(!ws.contains("bytes"), "{ws}");
+
+        // password_exec -> never quotes the command itself.
+        cfg.password_exec = Some("vault-cli get-secret prod".into());
+        let exec = password_diag(&cfg, &dir);
+        assert!(exec.contains("password command"), "{exec}");
+        assert!(!exec.contains("vault-cli"), "{exec}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
